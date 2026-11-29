@@ -483,12 +483,15 @@
 
   /**
    * 与 Cesium 内部 octEncodeInRange + octPackFloat 一致。
-   * 返回值可直接喂给 TerrainEncoding.encode 的法线参数（它内部会做 octPackFloat）。
-   * @returns {{x:number,y:number}} SNORM 量化后的八面体编码（x/y 为 0..255 整数）
+   * 将 SNORM 量化后的八面体编码（x/y 为 0..255 整数）直接写入 outXY[offset..offset+1]。
    */
-  function octEncode(x, y, z) {
+  function octEncode(x, y, z, outXY, offset) {
     const len = Math.abs(x) + Math.abs(y) + Math.abs(z);
-    if (!(len > 0)) return { x: 0, y: 0 };
+    if (!(len > 0)) {
+      outXY[offset] = 0;
+      outXY[offset + 1] = 0;
+      return;
+    }
     let px = x / len;
     let py = y / len;
     if (z < 0) {
@@ -499,7 +502,8 @@
       px = (1 - ax) * sx;
       py = (1 - ay) * sy;
     }
-    return { x: toSNorm(px), y: toSNorm(py) };
+    outXY[offset] = toSNorm(px);
+    outXY[offset + 1] = toSNorm(py);
   }
 
   // --------------------------- 法线计算 worker 池 ---------------------------
@@ -540,6 +544,43 @@
     return fallback;
   }
 
+  const POOL_CAP = 16;
+  const heightsBufPool = new Map();
+  const normalsBufPool = new Map();
+
+  function acquireHeights(gridCount) {
+    const list = heightsBufPool.get(gridCount);
+    if (list && list.length) return list.pop();
+    return new Float32Array(gridCount);
+  }
+
+  function releaseHeights(buf) {
+    if (!(buf instanceof Float32Array) || !buf.length) return;
+    let list = heightsBufPool.get(buf.length);
+    if (!list) {
+      list = [];
+      heightsBufPool.set(buf.length, list);
+    }
+    if (list.length < POOL_CAP) list.push(buf);
+  }
+
+  function acquireNormals(gridCount) {
+    const len = gridCount * 2;
+    const list = normalsBufPool.get(gridCount);
+    if (list && list.length) return list.pop();
+    return new Uint8Array(len);
+  }
+
+  function releaseNormals(buf, gridCount) {
+    if (!(buf instanceof Uint8Array) || !(gridCount > 0) || buf.length !== gridCount * 2 || !buf.buffer || !buf.buffer.byteLength) return;
+    let list = normalsBufPool.get(gridCount);
+    if (!list) {
+      list = [];
+      normalsBufPool.set(gridCount, list);
+    }
+    if (list.length < POOL_CAP) list.push(buf);
+  }
+
   const normalsPool = {
     workers: [],
     roundRobin: 0,
@@ -551,6 +592,7 @@
   function ensureNormalsPool() {
     if (normalsPool.failed) return null;
     if (normalsPool.workers.length) return normalsPool.workers;
+    const created = [];
     try {
       const count = resolveNormalsWorkerCount();
       if (count === 0) {
@@ -570,8 +612,13 @@
           normalsPool.pending.delete(msg.id);
           // 往返耗时：从派发到主线程收到结果（含 worker 计算 + 消息往返）
           stats.normalsWorkerMs += performance.now() - p.dispatchedAt;
-          if (msg.error) p.reject(new Error(msg.error));
-          else p.resolve(msg.normals);
+          if (msg.heights) releaseHeights(msg.heights);
+          if (msg.error) {
+            if (msg.normals) releaseNormals(msg.normals, p.gridCount);
+            p.reject(new Error(msg.error));
+          } else {
+            p.resolve(msg.normals);
+          }
         };
         w.onerror = function (e) {
           console.warn('[LETerrainNormals] 法线 worker 出错，回退主线程计算：', e && e.message);
@@ -582,11 +629,19 @@
           });
           normalsPool.pending.clear();
         };
-        normalsPool.workers.push(w);
+        created.push(w);
       }
+      normalsPool.workers.push.apply(normalsPool.workers, created);
       stats.normalsPoolSize = normalsPool.workers.length;
       return normalsPool.workers;
     } catch (err) {
+      for (let i = 0; i < created.length; i++) {
+        try {
+          if (created[i] && typeof created[i].terminate === 'function') created[i].terminate();
+        } catch (e) {
+          /* ignore */
+        }
+      }
       console.warn('[LETerrainNormals] 法线 worker 池创建失败，用主线程计算：', err);
       normalsPool.failed = true;
       return null;
@@ -595,22 +650,33 @@
 
   /**
    * 把法线计算派发到 worker。
-   * @returns {Promise<Float32Array>|null} null 表示 worker 不可用（调用方走主线程）
+   * @returns {Promise<Uint8Array>|null} null 表示 worker 不可用（调用方走主线程）
    */
   function computeNormalsInWorker(heights, W, H, rect) {
     const pool = ensureNormalsPool();
     if (!pool) return null;
     const id = ++normalsPool.seq;
     const dispatchedAt = performance.now();
-    // 传副本并转移其 buffer：转移后原 heights 仍可用于失败回退
-    const copy = new Float32Array(heights);
+    const gridCount = W * H;
+    // 传复用缓冲副本并转移其 buffer：转移后原 heights 仍可用于失败回退
+    const copy = acquireHeights(gridCount);
+    copy.set(heights.subarray(0, gridCount));
+    const outBuf = acquireNormals(gridCount);
     return new Promise(function (resolve, reject) {
-      normalsPool.pending.set(id, { resolve: resolve, reject: reject, dispatchedAt: dispatchedAt });
+      normalsPool.pending.set(id, {
+        resolve: resolve,
+        reject: reject,
+        dispatchedAt: dispatchedAt,
+        gridCount: gridCount,
+      });
       const w = pool[normalsPool.roundRobin % pool.length];
       normalsPool.roundRobin++;
       stats.normalsDispatched++;
       try {
-        w.postMessage({ id: id, heights: copy, W: W, H: H, rect: rect }, [copy.buffer]);
+        w.postMessage(
+          { id: id, heights: copy, normals: outBuf, W: W, H: H, rect: rect },
+          [copy.buffer, outBuf.buffer]
+        );
       } catch (err) {
         normalsPool.pending.delete(id);
         reject(err);
@@ -695,19 +761,18 @@
           ny /= len;
           nz /= len;
         }
-        const enc = octEncode(nx, ny, nz);
-        const o = (row + nr) * 2;
-        outXY[o] = enc.x;
-        outXY[o + 1] = enc.y;
+        octEncode(nx, ny, nz, outXY, (row + nr) * 2);
       }
     }
 
-    // 裙边顶点沿用其来源格点的法线（裙边只是遮裂缝，不参与光照语义）
-    for (let j = 0; j < edgeConcat.length; j++) {
-      const src = edgeConcat[j] * 2;
-      const dst = (gridCount + j) * 2;
-      outXY[dst] = outXY[src];
-      outXY[dst + 1] = outXY[src + 1];
+    // 若调用方传入了含裙边的完整数组，则同步填充裙边；若只传 gridCount*2，由 assembleNormalsMesh 直接按 edgeConcat 索引
+    if (edgeConcat && gridCount != null && outXY.length >= (gridCount + edgeConcat.length) * 2) {
+      for (let j = 0; j < edgeConcat.length; j++) {
+        const src = edgeConcat[j] * 2;
+        const dst = (gridCount + j) * 2;
+        outXY[dst] = outXY[src];
+        outXY[dst + 1] = outXY[src + 1];
+      }
     }
   }
 
@@ -724,9 +789,11 @@
   function buildNormalsMesh(base, W, H) {
     const prep = prepareNormalsMesh(base, W, H);
     // 同步兜底路径（worker 不可用时用）
-    const normals = new Float32Array(prep.vertexCount * 2);
-    computeVertexNormals(prep.heights, W, H, prep.rect, normals, prep.edgeConcat, prep.gridCount);
-    return assembleNormalsMesh(prep, normals);
+    const normals = acquireNormals(prep.gridCount);
+    computeVertexNormals(prep.heights, W, H, prep.rect, normals);
+    const out = assembleNormalsMesh(prep, normals);
+    releaseNormals(normals, prep.gridCount);
+    return out;
   }
 
   /**
@@ -806,12 +873,15 @@
     const gridCount = prep.gridCount;
     const edgeConcat = prep.edgeConcat;
 
-    // 裙边顶点沿用其来源格点的法线（裙边只是遮裂缝，不参与光照语义）
-    for (let j = 0; j < edgeConcat.length; j++) {
-      const src = edgeConcat[j] * 2;
-      const dst = (gridCount + j) * 2;
-      normals[dst] = normals[src];
-      normals[dst + 1] = normals[src + 1];
+    const hasSkirtNormals = normals.length >= vertexCount * 2;
+    if (hasSkirtNormals) {
+      // 若调用方传入了完整 vertexCount*2 数组，兼容旧语义补齐裙边槽位
+      for (let j = 0; j < edgeConcat.length; j++) {
+        const src = edgeConcat[j] * 2;
+        const dst = (gridCount + j) * 2;
+        normals[dst] = normals[src];
+        normals[dst + 1] = normals[src + 1];
+      }
     }
 
     // 重建顶点缓冲。
@@ -822,12 +892,25 @@
     const baseGsnOffset = baseStride - baseGsnCount;
 
     const newVerts = new Float32Array(vertexCount * newStride);
-    for (let i = 0; i < vertexCount; i++) {
+    for (let i = 0; i < gridCount; i++) {
       const src = i * baseStride;
       const dst = i * newStride;
       for (let k = 0; k < prefix; k++) newVerts[dst + k] = baseVerts[src + k];
       // 顶点法线：oct 编码后的 x/y 合并成一个 float（256*x + y），与 Cesium 一致
-      newVerts[dst + normalOffset] = 256 * normals[i * 2] + normals[i * 2 + 1];
+      const ni = i * 2;
+      newVerts[dst + normalOffset] = 256 * normals[ni] + normals[ni + 1];
+      if (newHasGsn && baseGsnCount) {
+        for (let k = 0; k < 3; k++) newVerts[dst + newGsnOffset + k] = baseVerts[src + baseGsnOffset + k];
+      }
+    }
+    // 裙边顶点直接通过 edgeConcat[j] 从 gridNormals 读取来源格点法线，免去二次分配拷贝
+    for (let j = 0; j < edgeConcat.length; j++) {
+      const i = gridCount + j;
+      const src = i * baseStride;
+      const dst = i * newStride;
+      for (let k = 0; k < prefix; k++) newVerts[dst + k] = baseVerts[src + k];
+      const ni = (hasSkirtNormals ? i : edgeConcat[j]) * 2;
+      newVerts[dst + normalOffset] = 256 * normals[ni] + normals[ni + 1];
       if (newHasGsn && baseGsnCount) {
         for (let k = 0; k < 3; k++) newVerts[dst + newGsnOffset + k] = baseVerts[src + baseGsnOffset + k];
       }
@@ -889,32 +972,35 @@
     if (!p) {
       // worker 池不可用 → 同步主线程算
       const t1 = performance.now();
-      const normals = new Float32Array(prep.vertexCount * 2);
-      computeVertexNormals(prep.heights, W, H, prep.rect, normals, prep.edgeConcat, prep.gridCount);
+      const normals = acquireNormals(prep.gridCount);
+      computeVertexNormals(prep.heights, W, H, prep.rect, normals);
       stats.normalsMs += performance.now() - t1;
       stats.normalsFallback++;
-      return Promise.resolve(assembleNormalsMesh(prep, normals));
+      const out = assembleNormalsMesh(prep, normals);
+      releaseNormals(normals, prep.gridCount);
+      return Promise.resolve(out);
     }
 
     return p.then(
       function (gridNormals) {
         // worker 往返耗时由 onmessage 里的 stats.normalsWorkerMs 记录
-        // worker 只返回格点法线（gridCount×2），装配时补裙边
-        const normals = new Float32Array(prep.vertexCount * 2);
-        normals.set(gridNormals.subarray(0, prep.gridCount * 2));
+        // worker 只返回格点法线（gridCount×2），装配时直接按 edgeConcat 补裙边
         const t2 = performance.now();
-        const out = assembleNormalsMesh(prep, normals);
+        const out = assembleNormalsMesh(prep, gridNormals);
         stats.assembleNormalsMs += performance.now() - t2;
+        releaseNormals(gridNormals, prep.gridCount);
         return out;
       },
       function (err) {
         console.warn('[LETerrainNormals] worker 法线计算失败，回退主线程：', err);
         const t1 = performance.now();
-        const normals = new Float32Array(prep.vertexCount * 2);
-        computeVertexNormals(prep.heights, W, H, prep.rect, normals, prep.edgeConcat, prep.gridCount);
+        const normals = acquireNormals(prep.gridCount);
+        computeVertexNormals(prep.heights, W, H, prep.rect, normals);
         stats.normalsMs += performance.now() - t1;
         stats.normalsFallback++;
-        return assembleNormalsMesh(prep, normals);
+        const out = assembleNormalsMesh(prep, normals);
+        releaseNormals(normals, prep.gridCount);
+        return out;
       }
     );
   }

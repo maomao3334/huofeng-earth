@@ -82,10 +82,13 @@
     mode: 'auto',
     tier: 'medium',
     effective: 'medium',
+    gpu: null,
     le: null,
     pending: false,
     frames: 0,
     windowStart: 0,
+    renderedThisTick: false,
+    visBound: false,
     lowWindows: 0,
     highWindows: 0,
     lastApply: 0,
@@ -117,20 +120,34 @@
   }
 
   function detectGPU() {
+    let gl = null;
     try {
       const canvas = document.createElement('canvas');
-      const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+      gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
       if (!gl) return '';
       const ext = gl.getExtension('WEBGL_debug_renderer_info');
       const info = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
       return String(info || '');
     } catch (err) {
       return '';
+    } finally {
+      try {
+        if (gl && typeof gl.getExtension === 'function') {
+          const loseExt = gl.getExtension('WEBGL_lose_context');
+          if (loseExt && typeof loseExt.loseContext === 'function') {
+            loseExt.loseContext();
+          }
+        }
+      } catch (err) {
+        /* ignore */
+      }
     }
   }
 
   function detectTier() {
-    const gpu = detectGPU().toLowerCase();
+    const rawGpu = detectGPU();
+    state.gpu = rawGpu;
+    const gpu = rawGpu.toLowerCase();
     const cores = Number(navigator.hardwareConcurrency) || 4;
     const mem = Number(navigator.deviceMemory) || 4;
     const mobile = /android|iphone|ipad|mobile/i.test(navigator.userAgent || '');
@@ -235,6 +252,13 @@
     }
     return profile.screenSpaceError;
   }
+  function flushImageryWarmPending() {
+    if (!state.imageryWarmPending || terrainBusy()) return;
+    const p = profileFor(state.imageryWarmPending);
+    state.imageryWarmPending = null;
+    warmImagery(p);
+  }
+
   function bindMotion(viewer) {
     if (!window.LEDemTiles || !window.LEDemTiles.streaming) return;
     const scene = viewer.scene, camera = viewer.camera, canvas = scene.canvas;
@@ -246,6 +270,7 @@
       scene.globe.maximumScreenSpaceError = stationaryError(viewer, profile);
       if (window.LETerrain) window.LETerrain.setQuality({ imageryDetail: nearNationalTerrain(viewer) ? 'high' : profile.imageryDetail });
       scene.requestRender();
+      flushImageryWarmPending();
     }
     function start() {
       moving = true; motionEpoch++;
@@ -371,6 +396,9 @@
         if (viewer.scene && viewer.scene.globe) {
           viewer.scene.globe.maximumScreenSpaceError = moving ? Math.max(4, profile.screenSpaceError * 2.5) : stationaryError(viewer, profile);
         }
+        if (viewer.scene && typeof viewer.scene.requestRender === 'function') {
+          viewer.scene.requestRender();
+        }
       }
       const T = window.LETerrain;
       if (T && typeof T.setQuality === 'function') {
@@ -453,10 +481,46 @@
     return false;
   }
 
-  function onFrame() {
+  function resetFrameWindow() {
+    state.frames = 0;
+    state.windowStart = 0;
+    state.renderedThisTick = false;
+  }
+
+  function onVisibilityChange() {
+    // 切后台或从后台恢复时清零采样窗口，防止标签页挂起导致误判低 FPS
+    resetFrameWindow();
+  }
+
+  function onPreUpdate() {
+    if (typeof document !== 'undefined' && document.hidden) {
+      resetFrameWindow();
+      return;
+    }
     const scene = state.le && state.le.viewer && state.le.viewer.scene;
-    if (!scene || scene.mode === 2 || scene.mode === 1) return; // 2D/哥伦布视图不统计
+    if (!scene || !scene.requestRenderMode) return;
+    if (state.renderedThisTick) {
+      state.renderedThisTick = false;
+    } else if (state.frames > 0) {
+      // 上一个 rAF tick 因 requestRenderMode 空闲跳过渲染：重置窗口，避免把空闲间隔算成低 FPS
+      state.frames = 0;
+      state.windowStart = 0;
+    }
+  }
+
+  function onFrame() {
+    if (typeof document !== 'undefined' && document.hidden) {
+      resetFrameWindow();
+      return;
+    }
+    const scene = state.le && state.le.viewer && state.le.viewer.scene;
+    if (!scene || scene.mode === 2 || scene.mode === 1) {
+      state.frames = 0;
+      state.windowStart = 0;
+      return; // 2D/哥伦布视图不统计
+    }
     const now = performance.now();
+    state.renderedThisTick = true;
     if (!state.windowStart) state.windowStart = now;
     state.frames += 1;
     const elapsed = now - state.windowStart;
@@ -466,11 +530,7 @@
     state.windowStart = now;
     if (state.mode !== 'auto') {
       // 手动档位也要能补上被推迟的预热
-      if (state.imageryWarmPending && !terrainBusy()) {
-        const p = profileFor(state.imageryWarmPending);
-        state.imageryWarmPending = null;
-        warmImagery(p);
-      }
+      flushImageryWarmPending();
       return;
     }
     // 地形加载期间不切换档位（会作废全部已建瓦片）
@@ -480,11 +540,7 @@
       return;
     }
     // 地形忙完之后，把之前推迟的影像预热补上
-    if (state.imageryWarmPending) {
-      const p = profileFor(state.imageryWarmPending);
-      state.imageryWarmPending = null;
-      warmImagery(p);
-    }
+    flushImageryWarmPending();
     if (fps < 16) {
       state.lowWindows += 1;
       state.highWindows = 0;
@@ -549,17 +605,33 @@
     const params = new URLSearchParams(location.search);
     const urlMode = params.get('perf');
     if (urlMode && MODE_ORDER.indexOf(urlMode) >= 0) state.mode = urlMode;
-    state.tier = detectTier();
+    if (state.gpu == null) state.tier = detectTier();
     bindButton();
     bindMotion(le.viewer);
     applyProfile(currentProfile());
     try {
+      le.viewer.scene.preUpdate.addEventListener(onPreUpdate);
       le.viewer.scene.postRender.addEventListener(onFrame);
     } catch (err) {
       console.warn('[LEPerf] 帧率监听失败', err);
     }
+    if (!state.visBound && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      state.visBound = true;
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    try {
+      const globe = le.viewer.scene && le.viewer.scene.globe;
+      if (globe && globe.tileLoadProgressEvent) {
+        globe.tileLoadProgressEvent.addEventListener(function (e) {
+          const q = typeof e === 'number' ? e : (e && e.queueLength);
+          if (!q) flushImageryWarmPending();
+        });
+      }
+    } catch (err) {
+      /* ignore */
+    }
     console.info(
-      '[LEPerf] GPU=' + detectGPU() + ' cores=' + navigator.hardwareConcurrency + ' tier=' + state.tier + ' mode=' + state.mode
+      '[LEPerf] GPU=' + (state.gpu || '') + ' cores=' + navigator.hardwareConcurrency + ' tier=' + state.tier + ' mode=' + state.mode
     );
   }
 
