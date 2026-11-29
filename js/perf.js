@@ -88,7 +88,7 @@
     frames: 0,
     windowStart: 0,
     renderedThisTick: false,
-    lastRenderAt: 0,
+    visBound: false,
     lowWindows: 0,
     highWindows: 0,
     lastApply: 0,
@@ -481,7 +481,22 @@
     return false;
   }
 
+  function resetFrameWindow() {
+    state.frames = 0;
+    state.windowStart = 0;
+    state.renderedThisTick = false;
+  }
+
+  function onVisibilityChange() {
+    // 切后台或从后台恢复时清零采样窗口，防止标签页挂起导致误判低 FPS
+    resetFrameWindow();
+  }
+
   function onPreUpdate() {
+    if (typeof document !== 'undefined' && document.hidden) {
+      resetFrameWindow();
+      return;
+    }
     const scene = state.le && state.le.viewer && state.le.viewer.scene;
     if (!scene || !scene.requestRenderMode) return;
     if (state.renderedThisTick) {
@@ -494,6 +509,10 @@
   }
 
   function onFrame() {
+    if (typeof document !== 'undefined' && document.hidden) {
+      resetFrameWindow();
+      return;
+    }
     const scene = state.le && state.le.viewer && state.le.viewer.scene;
     if (!scene || scene.mode === 2 || scene.mode === 1) {
       state.frames = 0;
@@ -502,13 +521,6 @@
     }
     const now = performance.now();
     state.renderedThisTick = true;
-    if (scene.requestRenderMode && state.lastRenderAt && (now - state.lastRenderAt) > 250) {
-      state.frames = 1;
-      state.windowStart = now;
-      state.lastRenderAt = now;
-      return;
-    }
-    state.lastRenderAt = now;
     if (!state.windowStart) state.windowStart = now;
     state.frames += 1;
     const elapsed = now - state.windowStart;
@@ -602,6 +614,10 @@
       le.viewer.scene.postRender.addEventListener(onFrame);
     } catch (err) {
       console.warn('[LEPerf] 帧率监听失败', err);
+    }
+    if (!state.visBound && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      state.visBound = true;
+      document.addEventListener('visibilitychange', onVisibilityChange);
     }
     try {
       const globe = le.viewer.scene && le.viewer.scene.globe;

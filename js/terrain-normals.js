@@ -572,7 +572,7 @@
   }
 
   function releaseNormals(buf, gridCount) {
-    if (!(buf instanceof Uint8Array) || buf.length !== gridCount * 2) return;
+    if (!(buf instanceof Uint8Array) || !(gridCount > 0) || buf.length !== gridCount * 2 || !buf.buffer || !buf.buffer.byteLength) return;
     let list = normalsBufPool.get(gridCount);
     if (!list) {
       list = [];
@@ -592,6 +592,7 @@
   function ensureNormalsPool() {
     if (normalsPool.failed) return null;
     if (normalsPool.workers.length) return normalsPool.workers;
+    const created = [];
     try {
       const count = resolveNormalsWorkerCount();
       if (count === 0) {
@@ -628,11 +629,19 @@
           });
           normalsPool.pending.clear();
         };
-        normalsPool.workers.push(w);
+        created.push(w);
       }
+      normalsPool.workers.push.apply(normalsPool.workers, created);
       stats.normalsPoolSize = normalsPool.workers.length;
       return normalsPool.workers;
     } catch (err) {
+      for (let i = 0; i < created.length; i++) {
+        try {
+          if (created[i] && typeof created[i].terminate === 'function') created[i].terminate();
+        } catch (e) {
+          /* ignore */
+        }
+      }
       console.warn('[LETerrainNormals] 法线 worker 池创建失败，用主线程计算：', err);
       normalsPool.failed = true;
       return null;

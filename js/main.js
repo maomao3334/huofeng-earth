@@ -751,6 +751,10 @@
           }
         }
       }
+      const ents = ds && ds.entities && ds.entities.values;
+      if (Array.isArray(ents)) {
+        for (let i = 0; i < ents.length; i++) unwatchEntity(ents[i]);
+      }
       if (ds) dsUnsubs.delete(ds);
     };
 
@@ -795,6 +799,7 @@
     let prevClockDay = viewer.clock && viewer.clock.currentTime ? viewer.clock.currentTime.dayNumber : 0;
     let prevClockSec = viewer.clock && viewer.clock.currentTime ? viewer.clock.currentTime.secondsOfDay : 0;
     const prevAlphas = [];
+    const prevLayerShow = [];
     const prevDsShow = [];
 
     try {
@@ -839,12 +844,20 @@
           const n = layers.length;
           if (prevAlphas.length !== n) {
             prevAlphas.length = n;
+            prevLayerShow.length = n;
             dirty = true;
           }
           for (let i = 0; i < n; i++) {
-            const a = layers.get(i).alpha;
+            const layer = layers.get(i);
+            if (!layer) continue;
+            const a = layer.alpha;
             if (a !== prevAlphas[i]) {
               prevAlphas[i] = a;
+              dirty = true;
+            }
+            const s = layer.show;
+            if (s !== prevLayerShow[i]) {
+              prevLayerShow[i] = s;
               dirty = true;
             }
           }

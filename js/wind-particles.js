@@ -155,7 +155,9 @@
     if (typeof bin.label === 'string') {
       const s = bin.label.trim();
       if (!s || /^[>≥]/.test(s)) return NaN;
-      const nums = s.match(/-?\d+(?:\.\d+)?/g);
+      // 将数字之间的区间连字符（如 "0-3 m/s"、"2.15-4.30"）拆成空格，避免右端数字被误判为负数
+      const normalized = s.replace(/(\d)\s*[-–—~]\s*(?=-?\d)/g, '$1 ');
+      const nums = normalized.match(/-?\d+(?:\.\d+)?/g);
       if (nums && nums.length) {
         const last = Number(nums[nums.length - 1]);
         if (isFinite(last)) return last;
