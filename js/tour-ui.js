@@ -6,7 +6,7 @@
  *   - 关键帧列表：改时长、删除、跳转
  *   - 播放 / 暂停 / 拖动时间
  *   - 导入 / 导出航线文件（JSON）
- *   - 导出单文件 HTML 播放器（零依赖，可离线播放）
+ *   - 导出 WebM 视频或内嵌视频的单文件 HTML（可离线播放）
  *
  * 对外 API：window.LETourUI
  *   init(le) / open() / close() / toggle()
@@ -184,15 +184,27 @@
     row4.appendChild(button('导入航线文件…', 'model-btn', function () {
       doLoadJson();
     }, '载入 .tour.json 航线文件'));
-    row4.appendChild(button('导出 HTML 播放器…', 'model-btn', function () {
-      doExportHtml();
-    }, '导出零依赖的单文件 HTML，可离线播放'));
+    const htmlButton = button('导出 HTML 播放器…', 'model-btn', function () {
+      doExport('html');
+    }, '录制 3D 运镜画面，生成可离线播放的单文件 HTML');
+    const videoButton = button('导出 WebM 视频…', 'model-btn', function () {
+      doExport('webm');
+    }, '录制 3D 运镜画面，保存为 WebM 视频');
+    htmlButton.disabled = videoButton.disabled = st.count < 2;
+    row4.append(htmlButton, videoButton);
     s4.appendChild(row4);
     s4.appendChild(el('p', 'model-note',
-      '航线文件是可读的 JSON，直接用记事本就能改。' +
-      'HTML 播放器把轨迹烘成采样点内嵌进文件，不引用任何外部资源，' +
-      '拷到任何一台电脑、任何浏览器都能离线播放。'));
+      '航线文件可重新编辑。HTML 和 WebM 会录下 3D 地图画面，导出耗时约等于航线时长；' +
+      '请将地图保持在前台。HTML 可离线播放，最多嵌入 3 分钟。'));
     body.appendChild(s4);
+    if (state.busy) {
+      body.querySelectorAll('button, input, select').forEach(function (node) { node.disabled = true; });
+      const msg = el('p', 'model-note', state.busyText || '正在准备 3D 运镜…');
+      msg.id = 'tour-export-progress';
+      msg.setAttribute('role', 'status');
+      s4.appendChild(msg);
+      s4.appendChild(button('取消导出', 'model-btn', function () { if (shell) shell.cancelExport(); }));
+    }
   }
 
   /** 第 i 站对应的累计时间。 */
@@ -217,6 +229,7 @@
 
   function doSaveJson() {
     const shell = window.LETourShell;
+    if (!shell) return;
     const text = shell.save();
     if (!text) { toast('没有可保存的航线', 'error'); return; }
     downloadBlob(text, (shell.getState().name || '航线') + '.tour.json', 'application/json');
@@ -242,20 +255,36 @@
     input.click();
   }
 
-  function doExportHtml() {
+  async function doExport(format) {
     const shell = window.LETourShell;
+    if (!shell || state.busy) return;
+    state.busy = true;
+    state.busyText = '';
+    const name = (shell.getState().name || '航线').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+    render();
     try {
-      const r = shell.exportHtml({});
-      downloadBlob(r.html, (shell.getState().name || '航线') + '.html', 'text/html;charset=utf-8');
-      toast('HTML 播放器已导出（' + Math.round(r.bytes / 1024) + ' KB · ' +
-        r.samples + ' 个采样点）', 'ok', 4500);
+      const opts = { onProgress: function (phase, fraction) {
+        state.busyText = phase === 'loading' ? '正在加载第一个镜头的地形和影像…' :
+          (phase === 'encoding' ? '正在保存视频…' : '正在录制 3D 运镜：' + Math.round(fraction * 100) + '%');
+        const msg = byId('tour-export-progress');
+        if (msg) msg.textContent = state.busyText;
+      } };
+      const isHtml = format === 'html';
+      const r = await (isHtml ? shell.exportHtml(opts) : shell.exportVideo(opts));
+      downloadBlob(isHtml ? r.html : r.blob, name + '.' + format,
+        isHtml ? 'text/html;charset=utf-8' : 'video/webm');
+      toast(isHtml ? 'HTML 电影播放器已导出' : 'WebM 运镜视频已导出', 'ok', 4500);
     } catch (err) {
-      toast('导出失败：' + (err && err.message ? err.message : String(err)), 'error', 5000);
+      if (err && err.name === 'AbortError') toast(err.message, 'ok', 3200);
+      else toast('导出失败：' + (err && err.message ? err.message : String(err)), 'error', 5000);
+    } finally {
+      state.busy = false;
+      render();
     }
   }
 
-  function downloadBlob(text, filename, mime) {
-    const blob = new Blob([text], { type: mime || 'text/plain;charset=utf-8' });
+  function downloadBlob(content, filename, mime) {
+    const blob = content instanceof Blob ? content : new Blob([content], { type: mime || 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;

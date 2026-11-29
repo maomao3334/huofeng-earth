@@ -5,13 +5,13 @@
  *
  *   1. 录制：把当前相机位置追加成关键帧
  *   2. 播放：按时间推进相机（用 Cesium 的 camera.setView 逐帧跟随）
- *   3. 导出：把整条航线烘成采样点，生成**零依赖的单文件 HTML 播放器**
+ *   3. 导出：录制真实 3D 场景，导出 WebM 或内嵌视频的单文件 HTML
  *
  * 对外 API：window.LETourShell
  *   newTour() / addKeyframe(opts) / removeKeyframe(i) / clear()
  *   load(fileText) / save() / list()
  *   play() / pause() / stop() / seek(t) / getState()
- *   exportHtml(opts) / downloadHtml(opts)
+ *   exportHtml(opts) / exportVideo(opts) / cancelExport()
  */
 (function () {
   'use strict';
@@ -30,6 +30,7 @@
     startT: 0,
     listeners: [],
     listenersBound: false,
+    exportJob: null,
   };
 
   function byId(id) { return document.getElementById(id); }
@@ -72,6 +73,8 @@
   }
 
   function newTour(name) {
+    stop();
+    state.startT = 0;
     state.tour = { version: T.VERSION, name: name || '未命名航线', keyframes: [] };
     emit('tour', { tour: state.tour });
     return state.tour;
@@ -163,6 +166,8 @@
       toast('航线文件读取失败：' + r.error, 'error', 5000);
       return null;
     }
+    stop();
+    state.startT = 0;
     state.tour = r.tour;
     if (r.tour.skipped && r.tour.skipped.length) {
       toast('已跳过 ' + r.tour.skipped.length + ' 个无效关键帧', 'error', 4500);
@@ -189,7 +194,6 @@
    *   电影运镜要的是**一条连续曲线**，用 setView 跟着样条走才对。
    */
   function tick() {
-    const le = getLE();
     if (!state.playing || !state.tour) return;
     const frames = state.tour.keyframes;
     const total = T.tourDuration(frames);
@@ -212,7 +216,7 @@
   function applyCamera(c) {
     if (!c) return;
     const le = getLE();
-    if (!le || !le.viewer) return;
+    if (!le || !le.viewer || (typeof le.viewer.isDestroyed === 'function' && le.viewer.isDestroyed())) return;
     le.viewer.camera.setView({
       destination: C.Cartesian3.fromDegrees(c.lon, c.lat, c.height),
       orientation: {
@@ -221,10 +225,13 @@
         roll: C.Math.toRadians(c.roll || 0),
       },
     });
+    if (le.viewer.scene && typeof le.viewer.scene.requestRender === 'function') {
+      le.viewer.scene.requestRender();
+    }
   }
 
   function play() {
-    if (state.playing) return;
+    if (state.playing || state.exportJob) return;
     if (!state.tour || state.tour.keyframes.length < 2) {
       toast('航线至少需要 2 个关键帧', 'error');
       return;
@@ -234,9 +241,11 @@
       toast('航线总时长为 0，请设置每段的秒数', 'error');
       return;
     }
+    const resumeT = Number.isFinite(state.t) && state.t > 0 && state.t < total ? state.t : 0;
     state.playing = true;
     state.startedAt = performance.now();
-    state.startT = 0;
+    state.t = resumeT;
+    state.startT = resumeT;
     state.raf = requestAnimationFrame(tick);
     emit('play', { playing: true });
   }
@@ -252,12 +261,13 @@
   function stop() {
     pause();
     state.t = 0;
+    state.startT = 0;
     emit('time', { t: 0, done: false });
   }
 
   /** 跳到某个时间点。 */
   function seek(t) {
-    if (!state.tour) return null;
+    if (!state.tour || state.exportJob) return null;
     const total = T.tourDuration(state.tour.keyframes);
     const tt = Math.max(0, Math.min(total, Number(t) || 0));
     state.t = tt;
@@ -271,272 +281,243 @@
   }
 
   /* ------------------------------------------------------------------ *
-   * 导出 HTML 播放器
+   * 录制当前 3D 场景，并生成可离线播放的单文件 HTML
    * ------------------------------------------------------------------ */
 
-  /**
-   * 生成零依赖的单文件 HTML 播放器。
-   *
-   * 【为什么自己写播放器而不是嵌 Cesium】
-   *   1) 离线要求：导出的文件不能引用 CDN；
-   *   2) 体积：整个 Cesium 压缩后好几 MB，导出一个几十 KB 的小文件更实用；
-   *   3) 足够：Tour 只需要「相机沿轨迹运动」，用 WebGL 画个地球球就够了，
-   *      不需要地形、影像瓦片那些重家伙。
-   *
-   * 轨迹点已经在服务端（浏览器内）烘成密集采样点，直接内嵌进 HTML。
-   */
-  function exportHtml(opts) {
-    opts = opts || {};
-    if (!state.tour || state.tour.keyframes.length < 2) {
-      throw new Error('航线至少需要 2 个关键帧才能导出');
-    }
-    const frames = state.tour.keyframes;
-    const total = T.tourDuration(frames);
-    const samples = T.sampleTour(frames, opts.step || 0.05);
-    const title = opts.title || state.tour.name || '我的航线';
-    const list = [];
-    samples.forEach(function (s) {
-      list.push([round(s.t, 3), round(s.lon, 6), round(s.lat, 6),
-                 round(s.height, 1), round(s.heading, 2), round(s.pitch, 2)]);
+  function waitForRenderedFrame(scene, signal, draw) {
+    return new Promise(function (resolve, reject) {
+      if (signal.aborted) { reject(signal.reason); return; }
+      let timer;
+      const remove = scene.postRender.addEventListener(function () {
+        try { finish(null, draw ? draw() : null); }
+        catch (err) { finish(err); }
+      });
+      const abort = function () { finish(signal.reason); };
+      function finish(err, value) {
+        remove();
+        clearTimeout(timer);
+        signal.removeEventListener('abort', abort);
+        if (err) reject(err);
+        else resolve(value);
+      }
+      signal.addEventListener('abort', abort, { once: true });
+      timer = setTimeout(function () { finish(new Error('地图停止渲染，无法继续录制')); }, 8000);
+      scene.requestRender();
     });
-    const payload = JSON.stringify(list);
-    const html = buildPlayerHtml(title, payload, total, frames.map(function (f) {
-      return { name: f.name, lon: f.lon, lat: f.lat, height: f.height, heading: f.heading, pitch: f.pitch };
-    }));
-    return { html: html, bytes: html.length, samples: samples.length, duration: total };
   }
 
-  function round(n, d) {
-    const v = Number(n);
-    if (!isFinite(v)) return 0;
-    const p = Math.pow(10, d == null ? 2 : d);
-    return Math.round(v * p) / p;
+  function cancelExport(message) {
+    if (!state.exportJob) return;
+    state.exportJob.abort(new DOMException(message || '已取消导出', 'AbortError'));
   }
 
-  function buildPlayerHtml(title, payload, total, stops) {
-    const stopsJson = JSON.stringify(stops || []);
-    // 注意：下面整段脚本是**字符串模板**，不要用 ${} 插值 JS 代码 ——
-    // 播放器的 JS 是要原样落进导出文件的。
-    return [
-'<!DOCTYPE html>',
-'<html lang="zh-CN"><head><meta charset="utf-8">',
-'<meta name="viewport" content="width=device-width,initial-scale=1">',
-'<title>' + escapeHtml(title) + '</title>',
-'<style>',
-'  html,body{margin:0;height:100%;background:#05080b;color:#cfd8e3;font:13px/1.5 system-ui,"Microsoft YaHei",sans-serif;overflow:hidden}',
-'  canvas{display:block;width:100%;height:100%}',
-'  #hud{position:fixed;left:0;right:0;top:0;padding:10px 14px;background:linear-gradient(#05080bee,#05080b00);',
-'       display:flex;gap:14px;align-items:center;pointer-events:none;flex-wrap:wrap}',
-'  #title{font-weight:600;color:#fff;font-size:15px}',
-'  #info{color:#8fa3b8;font-variant-numeric:tabular-nums}',
-'  #ctl{position:fixed;left:0;right:0;bottom:0;padding:10px 14px;background:linear-gradient(#05080b00,#05080bcc);',
-'       display:flex;gap:10px;align-items:center}',
-'  button{background:#16212c;color:#cfd8e3;border:1px solid #2a3948;border-radius:4px;padding:4px 12px;cursor:pointer;font:inherit}',
-'  button:hover{background:#1e2a34;color:#fff}',
-'  #bar{flex:1;accent-color:#e8892f}',
-'  #clock{color:#8fa3b8;font-variant-numeric:tabular-nums;min-width:96px;text-align:right}',
-'  #hint{position:fixed;right:14px;top:46px;color:#6f8296;font-size:11px;text-align:right}',
-'</style></head><body>',
-'<canvas id="cv"></canvas>',
-'<div id="hud"><span id="title">' + escapeHtml(title) + '</span><span id="info"></span></div>',
-'<div id="hint">拖动 = 旋转视角 · 滚轮 = 缩放 · 空格 = 播放/暂停</div>',
-'<div id="ctl">',
-'  <button id="play">▶ 播放</button>',
-'  <input id="bar" type="range" min="0" max="1000" value="0">',
-'  <span id="clock">0.0 / ' + round(total, 1) + ' s</span>',
-'</div>',
-'<script>',
-'(function(){',
-'  "use strict";',
-'  var P = ' + payload + ';          // [t, lon, lat, height, heading, pitch]',
-'  var STOPS = ' + stopsJson + ';',
-'  var TOTAL = ' + round(total, 3) + ';',
-'  var cv = document.getElementById("cv"), ctx = cv.getContext("2d");',
-'  var bar = document.getElementById("bar"), clock = document.getElementById("clock"),',
-'      info = document.getElementById("info"), playBtn = document.getElementById("play");',
-'  var playing = false, t = 0, last = 0;',
-'  var yaw = 0, pitch = -0.6, dist = 3.0, dragging = false, lx = 0, ly = 0;',
-'  var R = 6371000;',
-'',
-'  function resize(){ cv.width = cv.width; }',
-'  function fit(){ cv.width = innerWidth * devicePixelRatio; cv.height = innerHeight * devicePixelRatio; }',
-'  addEventListener("resize", fit); fit();',
-'',
-'  function sample(tt){',
-'    if (!P.length) return [0,0,0,0,0,-1];',
-'    if (tt <= P[0][0]) return P[0].slice(1);',
-'    if (tt >= P[P.length-1][0]) return P[P.length-1].slice(1);',
-'    var lo = 0, hi = P.length-1;',
-'    while (hi - lo > 1){ var mid = (lo+hi)>>1; if (P[mid][0] <= tt) lo = mid; else hi = mid; }',
-'    var a = P[lo], b = P[hi];',
-'    var span = b[0]-a[0];',
-'    var u = span > 0 ? (tt-a[0])/span : 0;',
-'    // 【索引必须对齐】',
-'    //   P 的每项是 [t, lon, lat, height, heading, pitch]，共 6 个；',
-'    //   slice(1) 之后是 [lon, lat, height, heading, pitch]，共 5 个。',
-'    //   所以 heading 是 s[3]、pitch 是 s[4] —— 早先写成 s[4]/s[5] 时',
-'    //   s[5] 是 undefined，NaN 一路传到 createRadialGradient，',
-'    //   直接把整个 draw() 打死，播放器一片黑。',
-'    return [ a[1]+(b[1]-a[1])*u, a[2]+(b[2]-a[2])*u, a[3]+(b[3]-a[3])*u,',
-'             a[4]+(b[4]-a[4])*u, a[5]+(b[5]-a[5])*u ];',
-'  }',
-'',
-'  // 方位角差（度，带符号，落在 -180..180）',
-'  function angDiff(a,b){ var d = (a-b+540)%360-180; return d; }',
-'',
-'  // 【视线朝向跟着航迹走，而不是死用关键帧里的 heading】',
-'  //   关键帧的 heading 是用户自己填的，可能和航线实际前进方向差得很远',
-'  //   （比如先往西南飞、再掉头回东北）。死用 heading 的话，',
-'  //   轨迹和站点会被甩到画面外，播放器看着像空转。',
-'  //   做法：看向「前方 2.5 秒处」的那个采样点，永远把航迹放在画面里。',
-'  function bearingTo(lon1,lat1,lon2,lat2){',
-'    var p1 = lat1*Math.PI/180, p2 = lat2*Math.PI/180, dl = (lon2-lon1)*Math.PI/180;',
-'    var y = Math.sin(dl)*Math.cos(p2);',
-'    var x = Math.cos(p1)*Math.sin(p2) - Math.sin(p1)*Math.cos(p2)*Math.cos(dl);',
-'    return (Math.atan2(y,x)*180/Math.PI+360)%360;',
-'  }',
-'  function viewHeading(lon, lat, tt){',
-'    var ahead = sample(tt + 2.5);',
-'    if (!ahead) return 0;',
-'    var dLon = ahead[0]-lon, dLat = ahead[1]-lat;',
-'    // 就在原地（航线首尾重合）就没方向可言，随便朝北',
-'    if (Math.abs(dLon) < 1e-7 && Math.abs(dLat) < 1e-7) return 0;',
-'    return bearingTo(lon, lat, ahead[0], ahead[1]);',
-'  }',
-'',
-'  function draw(){',
-'    var s = sample(t);',
-'    var lon = s[0], lat = s[1], h = Math.max(200, s[2]);',
-'    // 相机位置：球面之上抬高 h 米（跟真实飞行一致），',
-'    // 否则脚下那一站正好落在相机平面上，会被 z<=1 的剔除条件丢掉。',
-'    var phi = lat*Math.PI/180, lam = lon*Math.PI/180;',
-'    var upx = Math.cos(phi)*Math.cos(lam), upy = Math.cos(phi)*Math.sin(lam), upz = Math.sin(phi);',
-'    var cx = (R+h)*upx, cy = (R+h)*upy, cz = (R+h)*upz;',
-'    // 视线方向（heading/pitch）',
-'    var hd = viewHeading(lon, lat, t)*Math.PI/180;',
-'    var ptDeg = s[4]; if (ptDeg > -5) ptDeg = -15; if (ptDeg < -70) ptDeg = -70;',
-'    var pt = ptDeg*Math.PI/180;',
-'    var fwd = [Math.cos(pt)*Math.sin(hd), Math.cos(pt)*Math.cos(hd), Math.sin(pt)];',
-'    // 东/北/上 三个基向量',
-'    var east = [-Math.sin(lam), Math.cos(lam), 0];',
-'    var north = [-Math.sin(phi)*Math.cos(lam), -Math.sin(phi)*Math.sin(lam), Math.cos(phi)];',
-'    var up = [Math.cos(phi)*Math.cos(lam), Math.cos(phi)*Math.sin(lam), Math.sin(phi)];',
-'    function basis(){',
-'      // 把视线向量投影到该点的东/北/上坐标系',
-'      var e = fwd[0]*east[0]+fwd[1]*east[1]+fwd[2]*east[2];',
-'      var n = fwd[0]*north[0]+fwd[1]*north[1]+fwd[2]*north[2];',
-'      var u = fwd[0]*up[0]+fwd[1]*up[1]+fwd[2]*up[2];',
-'      return [e,n,u];',
-'    }',
-'    var b = basis();',
-'    // 视线方向（世界系）',
-'    var dir = [ east[0]*b[0]+north[0]*b[1]+up[0]*b[2],',
-'                east[1]*b[0]+north[1]*b[1]+up[1]*b[2],',
-'                east[2]*b[0]+north[2]*b[1]+up[2]*b[2] ];',
-'    var dl = Math.hypot(dir[0],dir[1],dir[2]) || 1;',
-'    dir = [dir[0]/dl, dir[1]/dl, dir[2]/dl];',
-'    // 侧向 = dir × up',
-'    var side = [ dir[1]*up[2]-dir[2]*up[1], dir[2]*up[0]-dir[0]*up[2], dir[0]*up[1]-dir[1]*up[0] ];',
-'    var sl = Math.hypot(side[0],side[1],side[2]) || 1;',
-'    side = [side[0]/sl, side[1]/sl, side[2]/sl];',
-'    var realUp = [ side[1]*dir[2]-side[2]*dir[1], side[2]*dir[0]-side[0]*dir[2], side[0]*dir[1]-side[1]*dir[0] ];',
-'    var W = cv.width, H = cv.height, F = Math.min(W,H) * 0.5;',
-'    function proj(p){',
-'      var d = p[0]-cx, e = p[1]-cy, f = p[2]-cz;',
-'      var z = d*dir[0]+e*dir[1]+f*dir[2];',
-'      if (z <= 1) return null;',
-'      var x = d*side[0]+e*side[1]+f*side[2];',
-'      var y = d*realUp[0]+e*realUp[1]+f*realUp[2];',
-'      return [ W/2 + x/z*F, H/2 - y/z*F, z ];',
-'    }',
-'    ctx.fillStyle = "#05080b"; ctx.fillRect(0,0,W,H);',
-'    // 地球（外圈高光 + 网格）',
-'    var c0 = proj([0,0,0]);',
-'    if (c0){',
-'      var rad = F * R / Math.max(1,c0[2]);',
-'      var g = ctx.createRadialGradient(c0[0]-rad*0.3, c0[1]-rad*0.3, rad*0.1, c0[0], c0[1], rad);',
-'      g.addColorStop(0, "#1d3550"); g.addColorStop(1, "#0b1622");',
-'      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(c0[0], c0[1], rad, 0, 7); ctx.fill();',
-'      ctx.strokeStyle = "rgba(120,160,200,.18)"; ctx.lineWidth = 1 * devicePixelRatio;',
-'      ctx.beginPath(); ctx.arc(c0[0], c0[1], rad, 0, 7); ctx.stroke();',
-'      // 经纬网',
-'      ctx.strokeStyle = "rgba(120,160,200,.10)";',
-'      for (var k=-60;k<=60;k+=30){',
-'        var pa=[], pb=[];',
-'        for (var q=0;q<=36;q++){',
-'          var la = k*Math.PI/180, lo2 = q*Math.PI*2/36;',
-'          pa.push(proj([R*Math.cos(la)*Math.cos(lo2), R*Math.cos(la)*Math.sin(lo2), R*Math.sin(la)]));',
-'        }',
-'        ctx.beginPath();',
-'        for (var i2=0;i2<pa.length;i2++){ if(!pa[i2]) continue;',
-'          if(i2===0) ctx.moveTo(pa[i2][0],pa[i2][1]); else ctx.lineTo(pa[i2][0],pa[i2][1]); }',
-'        ctx.stroke();',
-'      }',
-'      // 轨迹',
-'      ctx.strokeStyle = "#e8892f"; ctx.lineWidth = 2 * devicePixelRatio;',
-'      ctx.beginPath();',
-'      var started = false;',
-'      for (var j=0;j<P.length;j++){',
-'        var pp = sample(P[j][0]);',
-'        var la2 = pp[1]*Math.PI/180, lo3 = pp[0]*Math.PI/180;',
-'        var pt2 = proj([R*Math.cos(la2)*Math.cos(lo3), R*Math.cos(la2)*Math.sin(lo3), R*Math.sin(la2)]);',
-'        if(!pt2) continue;',
-'        if(!started){ ctx.moveTo(pt2[0],pt2[1]); started=true; } else ctx.lineTo(pt2[0],pt2[1]);',
-'      }',
-'      ctx.stroke();',
-'      // 站点',
-'      for (var m=0;m<STOPS.length;m++){',
-'        var sp = STOPS[m];',
-'        var la3 = sp.lat*Math.PI/180, lo4 = sp.lon*Math.PI/180;',
-'        var ps = proj([R*Math.cos(la3)*Math.cos(lo4), R*Math.cos(la3)*Math.sin(lo4), R*Math.sin(la3)]);',
-'        if(!ps) continue;',
-'        ctx.fillStyle = "#6fd6b4"; ctx.beginPath();',
-'        ctx.arc(ps[0], ps[1], 3.5*devicePixelRatio, 0, 7); ctx.fill();',
-'      }',
-'      // 当前点',
-'      var pc = proj([cx,cy,cz]);',
-'      if(pc){ ctx.fillStyle = "#ffb454"; ctx.beginPath();',
-'        ctx.arc(pc[0], pc[1], 5*devicePixelRatio, 0, 7); ctx.fill(); }',
-'    }',
-'    info.textContent = lon.toFixed(4)+", "+lat.toFixed(4)+"  "+Math.round(h)+" m";',
-'    clock.textContent = t.toFixed(1)+" / "+TOTAL.toFixed(1)+" s";',
-'    bar.value = String(TOTAL>0 ? Math.round(t/TOTAL*1000) : 0);',
-'    requestAnimationFrame(draw);',
-'  }',
-'',
-'  function loop(ts){',
-'    if(!playing) return;',
-'    if(!last) last = ts;',
-'    var dt = (ts-last)/1000; last = ts;',
-'    t += dt;',
-'    if(t >= TOTAL){ t = TOTAL; playing=false; playBtn.textContent="▶ 播放"; }',
-'    requestAnimationFrame(loop);',
-'  }',
-'  playBtn.addEventListener("click", function(){',
-'    if(playing){ playing=false; playBtn.textContent="▶ 播放"; return; }',
-'    if(t >= TOTAL) t = 0;',
-'    playing = true; playBtn.textContent="⏸ 暂停"; last = 0; requestAnimationFrame(loop);',
-'  });',
-'  bar.addEventListener("input", function(){',
-'    t = TOTAL * (Number(bar.value)/1000); playing=false; playBtn.textContent="▶ 播放";',
-'  });',
-'  cv.addEventListener("pointerdown", function(e){ dragging=true; lx=e.clientX; ly=e.clientY; });',
-'  addEventListener("pointerup", function(){ dragging=false; });',
-'  addEventListener("pointermove", function(e){',
-'    if(!dragging) return;',
-'    yaw -= (e.clientX-lx)*0.004; pitch -= (e.clientY-ly)*0.004;',
-'    pitch = Math.max(-1.5, Math.min(1.5, pitch));',
-'    lx=e.clientX; ly=e.clientY;',
-'  });',
-'  cv.addEventListener("wheel", function(e){ dist *= (1 + e.deltaY*0.001);',
-'    dist = Math.max(1.05, Math.min(20, dist)); e.preventDefault(); }, {passive:false});',
-'  addEventListener("keydown", function(e){',
-'    if(e.code === "Space"){ e.preventDefault(); playBtn.click(); }',
-'  });',
-'  draw();',
-'})();',
-'</script></body></html>',
-    ].join('\n');
+  // Chromium 的流式 WebM 默认没有 Duration，导致进度条没有终点。
+  // 只处理无 SeekHead、未知 Segment 长度的录制头，已写时长及别的布局保持原样。
+  async function addRecordingDuration(blob, elapsedMs) {
+    if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return blob;
+    const bytes = new Uint8Array(await blob.slice(0, 8192).arrayBuffer());
+    function vint(at, max, keepMarker) {
+      let mark = 128, len = 1;
+      if (!bytes[at]) return null;
+      while (!(bytes[at] & mark)) { mark >>= 1; len++; }
+      if (len > max || at + len > bytes.length) return null;
+      let value = keepMarker ? bytes[at] : bytes[at] & (mark - 1);
+      let unknown = !keepMarker && value === mark - 1;
+      for (let i = 1; i < len; i++) {
+        value = value * 256 + bytes[at + i];
+        unknown = unknown && bytes[at + i] === 255;
+      }
+      return { len: len, value: unknown ? null : value };
+    }
+    function element(at) {
+      const id = vint(at, 4, true);
+      const size = id && vint(at + id.len, 8, false);
+      if (!size || (size.value !== null && !Number.isSafeInteger(size.value))) return null;
+      const data = at + id.len + size.len;
+      return { id: id.value, sizeAt: at + id.len, data: data, end: size.value === null ? null : data + size.value };
+    }
+    const ebml = element(0);
+    if (!ebml || ebml.id !== 0x1a45dfa3 || ebml.end === null) return blob;
+    const segment = element(ebml.end);
+    if (!segment || segment.id !== 0x18538067 || segment.end !== null) return blob;
+    const info = element(segment.data);
+    if (!info || info.id !== 0x1549a966 || info.end === null || info.end > bytes.length) return blob;
+    const tracks = element(info.end);
+    const cluster = tracks && tracks.end !== null && element(tracks.end);
+    if (!tracks || tracks.id !== 0x1654ae6b || !cluster || cluster.id !== 0x1f43b675 || cluster.end !== null) return blob;
+    let scale = 1000000;
+    for (let at = info.data; at < info.end;) {
+      const e = element(at);
+      if (!e || e.end === null || e.end > info.end || e.id === 0x4489 || e.id === 0xbf) return blob;
+      if (e.id === 0x2ad7b1) {
+        scale = 0;
+        for (let i = e.data; i < e.end; i++) scale = scale * 256 + bytes[i];
+        if (!Number.isSafeInteger(scale) || scale <= 0) return blob;
+      }
+      at = e.end;
+    }
+    const duration = new Uint8Array(11);
+    duration.set([0x44, 0x89, 0x88]);
+    new DataView(duration.buffer).setFloat64(3, elapsedMs * 1000000 / scale);
+    let length = info.end - info.data + duration.length;
+    let width = 1;
+    while (length >= Math.pow(2, 7 * width) - 1) width++;
+    const size = new Uint8Array(width);
+    for (let i = width - 1; i >= 0; i--) { size[i] = length & 255; length >>= 8; }
+    size[0] |= 128 >> (width - 1);
+    return new Blob([blob.slice(0, info.sizeAt), size, blob.slice(info.data, info.end), duration,
+      blob.slice(info.end)], { type: blob.type });
+  }
+
+  async function exportVideo(opts) {
+    opts = opts || {};
+    if (state.exportJob) throw new Error('已有运镜正在导出');
+    if (!state.tour || state.tour.keyframes.length < 2) throw new Error('航线至少需要 2 个关键帧才能导出');
+    const frames = state.tour.keyframes.map(function (k) { return Object.assign({}, k); });
+    const title = opts.title || state.tour.name || '我的航线';
+    const duration = T.tourDuration(frames);
+    if (!Number.isFinite(duration) || duration <= 0) throw new Error('请设置有效的航线时长');
+    if (opts.forHtml && duration > 180) throw new Error('HTML 播放器最多嵌入 3 分钟视频；长航线请导出 WebM');
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const viewer = (getLE() || {}).viewer;
+    if (!viewer || viewer.scene.mode !== C.SceneMode.SCENE3D) throw new Error('请切换到 3D 视图后再导出');
+    if (document.hidden) throw new Error('请保持地图页面在前台后再导出');
+    const scene = viewer.scene;
+    const camera = viewer.camera;
+    const input = scene.screenSpaceCameraController;
+    const source = scene.canvas;
+    const capture = document.createElement('canvas');
+    const maxEdge = Math.min(1, 1280 / source.width, 720 / source.height);
+    capture.width = Math.trunc(source.width * maxEdge / 2) * 2;
+    capture.height = Math.trunc(source.height * maxEdge / 2) * 2;
+    if (!capture.width || !capture.height) throw new Error('地图画布尚未就绪');
+    const ctx = capture.getContext('2d', { alpha: false });
+    if (!ctx || !capture.captureStream || !window.MediaRecorder) throw new Error('当前浏览器不支持运镜录制，请使用 Edge 或 Chrome');
+    const mime = ['video/webm;codecs=vp8', 'video/webm'].find(function (type) {
+      return MediaRecorder.isTypeSupported(type);
+    });
+    if (!mime) throw new Error('当前浏览器不支持 WebM 编码，请使用 Edge 或 Chrome');
+
+    const original = {
+      destination: C.Cartesian3.clone(camera.positionWC),
+      orientation: { direction: C.Cartesian3.clone(camera.directionWC), up: C.Cartesian3.clone(camera.upWC) },
+    };
+    const inputWasEnabled = input ? input.enableInputs : false;
+    let stream, recorder, recorded;
+    const keepVisible = function () { if (document.hidden) cancelExport('页面已切到后台，录制已取消'); };
+    const progress = typeof opts.onProgress === 'function' ? opts.onProgress : function () {};
+    function drawScene() { ctx.drawImage(source, 0, 0, capture.width, capture.height); }
+    state.exportJob = controller;
+    document.addEventListener('visibilitychange', keepVisible);
+    try {
+      pause();
+      camera.cancelFlight();
+      if (input) input.enableInputs = false;
+      progress('loading', 0);
+      applyCamera(T.cameraAt(frames, 0));
+      // 至少渲染两帧，给首个镜头的影像与地形留出加载时间。
+      const readyBy = performance.now() + 8000;
+      await waitForRenderedFrame(scene, signal);
+      do {
+        await waitForRenderedFrame(scene, signal, drawScene);
+      } while (scene.globe && !scene.globe.tilesLoaded && performance.now() < readyBy);
+      signal.throwIfAborted();
+      stream = capture.captureStream(30);
+      recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4500000 });
+      let bytes = 0;
+      recorded = new Promise(function (resolve, reject) {
+        const chunks = [];
+        recorder.ondataavailable = function (event) {
+          if (!event.data.size) return;
+          bytes += event.data.size;
+          if (opts.forHtml && bytes > 100 * 1024 * 1024) {
+            controller.abort(new Error('录制体积超过 HTML 播放器上限，请直接导出 WebM'));
+            reject(signal.reason);
+            return;
+          }
+          chunks.push(event.data);
+        };
+        recorder.onerror = function (event) {
+          const err = event.error || new Error('视频编码失败');
+          controller.abort(err);
+          reject(err);
+        };
+        recorder.onstop = function () {
+          resolve(new Blob(chunks, { type: 'video/webm' }));
+        };
+      });
+      // 编码器可能在帧循环未结束时异步报错。
+      recorded.catch(function () {});
+      recorder.start(1000);
+      const start = performance.now();
+      let lastUpdate = -1;
+      while (true) {
+        const t = Math.min(duration, (performance.now() - start) / 1000);
+        applyCamera(T.cameraAt(frames, t));
+        await waitForRenderedFrame(scene, signal, drawScene);
+        if (t === duration || t - lastUpdate >= 0.25) {
+          progress('recording', t / duration);
+          lastUpdate = t;
+        }
+        if (t === duration) break;
+      }
+      // 让采集流有时间提交最后一帧，再结束编码。
+      const tail = performance.now() + 1000 / 30;
+      while (performance.now() < tail) await waitForRenderedFrame(scene, signal);
+      progress('encoding', 1);
+      recorder.stop();
+      const recordedMs = performance.now() - start;
+      let finishTimer;
+      let blob;
+      try {
+        blob = await Promise.race([recorded, new Promise(function (_resolve, reject) {
+          finishTimer = setTimeout(function () { reject(new Error('视频编码未能完成')); }, 8000);
+        })]);
+      } finally {
+        clearTimeout(finishTimer);
+      }
+      signal.throwIfAborted();
+      if (!blob.size) throw new Error('浏览器没有录到视频帧');
+      blob = await addRecordingDuration(blob, recordedMs);
+      signal.throwIfAborted();
+      return { blob: blob, title: title, duration: duration };
+    } finally {
+      try {
+        if (recorder && recorder.state !== 'inactive') recorder.stop();
+      } catch (_) {}
+      if (stream) stream.getTracks().forEach(function (track) { track.stop(); });
+      document.removeEventListener('visibilitychange', keepVisible);
+      state.exportJob = null;
+      if (input) input.enableInputs = inputWasEnabled;
+      if (typeof viewer.isDestroyed !== 'function' || !viewer.isDestroyed()) {
+        camera.setView(original);
+        scene.requestRender();
+      }
+    }
+  }
+
+  async function exportHtml(opts) {
+    const result = await exportVideo(Object.assign({}, opts, { forHtml: true }));
+    const url = await new Promise(function (resolve, reject) {
+      const reader = new FileReader();
+      reader.onload = function () { resolve(reader.result); };
+      reader.onerror = function () { reject(new Error('无法封装 HTML 视频')); };
+      reader.readAsDataURL(result.blob);
+    });
+    if (typeof url !== 'string' || !/^data:video\//i.test(url)) {
+      throw new Error('无法封装 HTML 视频');
+    }
+    const title = escapeHtml(result.title);
+    const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
+      '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+      '<title>' + title + ' · 电影运镜</title><style>' +
+      'body{margin:0;min-height:100vh;display:grid;grid-template-rows:auto 1fr;gap:12px;box-sizing:border-box;' +
+      'padding:16px;background:#0a1018;color:#e9f0f8;font:15px system-ui,sans-serif}' +
+      'h1{margin:0;font-size:18px}video{width:100%;height:100%;min-height:0;object-fit:contain;background:#000}' +
+      '</style></head><body><h1>' + title + '</h1>' +
+      '<video controls playsinline preload="metadata" src="' + escapeHtml(url) + '">请用支持 WebM 的浏览器打开。</video></body></html>';
+    return { html: html, bytes: new Blob([html]).size, duration: result.duration };
   }
 
   function escapeHtml(s) {
@@ -592,6 +573,8 @@
     stop: stop,
     seek: seek,
     exportHtml: exportHtml,
+    exportVideo: exportVideo,
+    cancelExport: cancelExport,
     currentCamera: currentCamera,
     getState: getState,
     on: function (fn) { state.listeners.push(fn); return fn; },

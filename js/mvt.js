@@ -20,6 +20,10 @@
   'use strict';
 
   var VERSION = '1.0.0';
+  var UTF8_DECODER = null;
+  if (typeof TextDecoder === 'function') {
+    try { UTF8_DECODER = new TextDecoder('utf-8'); } catch (e) { UTF8_DECODER = null; }
+  }
 
   /* =========================================================================================
    * 1. 基础工具
@@ -78,8 +82,8 @@
     var end = start + len;
     this.pos = end;
     var sub = this.bytes.subarray(start, end);
-    if (typeof TextDecoder === 'function') {
-      try { return new TextDecoder('utf-8').decode(sub); } catch (e) { /* fallthrough */ }
+    if (UTF8_DECODER) {
+      try { return UTF8_DECODER.decode(sub); } catch (e) { /* fallthrough */ }
     }
     var s = '';
     for (var i = 0; i < sub.length; i++) s += String.fromCharCode(sub[i]);

@@ -105,14 +105,22 @@
    * （'测试' 变成 'æµè¯'）—— 必须按 UTF-8 解。
    * 解不出来（真·Latin-1）时退回逐字节。
    */
+  let UTF8_FATAL_DECODER = null;
+  if (typeof TextDecoder === 'function') {
+    try { UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true }); } catch (e) { UTF8_FATAL_DECODER = null; }
+  }
+
   function decodeText(bytes) {
-    try {
-      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    } catch (e) {
-      let s = '';
-      for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-      return s;
+    if (UTF8_FATAL_DECODER) {
+      try {
+        return UTF8_FATAL_DECODER.decode(bytes);
+      } catch (e) {
+        // 退回逐字节 Latin-1 解码
+      }
     }
+    let s = '';
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return s;
   }
 
   /* ================================================================

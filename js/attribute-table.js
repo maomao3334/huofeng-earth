@@ -21,7 +21,9 @@
   let panel = null;
   let currentLayer = null;
   let currentRows = [];
+  let shownRows = [];
   let filterText = '';
+  let filterTimer = null;
   let sortKey = null;
   let sortDesc = false;
 
@@ -55,7 +57,26 @@
     });
     panel.querySelector('#attr-filter').addEventListener('input', (ev) => {
       filterText = String(ev.target.value || '').trim().toLowerCase();
+      if (filterTimer) clearTimeout(filterTimer);
+      filterTimer = setTimeout(() => {
+        filterTimer = null;
+        renderBody();
+      }, 150);
+    });
+    const body = panel.querySelector('#attr-body');
+    body.addEventListener('click', (ev) => {
+      const th = ev.target && ev.target.closest ? ev.target.closest('th[data-sort]') : null;
+      if (!th || !body.contains(th)) return;
+      const key = th.dataset.sort;
+      if (sortKey === key) sortDesc = !sortDesc;
+      else { sortKey = key; sortDesc = false; }
       renderBody();
+    });
+    body.addEventListener('dblclick', (ev) => {
+      const tr = ev.target && ev.target.closest ? ev.target.closest('tbody tr[data-i]') : null;
+      if (!tr || !body.contains(tr)) return;
+      const r = shownRows[parseInt(tr.dataset.i, 10)];
+      if (r && r.entity) flyToEntity(r.entity);
     });
     panel.querySelector('#attr-export-csv').addEventListener('click', () => exportCsv());
     panel.querySelector('#attr-export-geojson').addEventListener('click', () => exportGeoJson());
@@ -194,6 +215,7 @@
     const body = panel.querySelector('#attr-body');
     if (!body) return;
     if (!currentLayer) {
+      shownRows = [];
       body.innerHTML = '<div class="attr-empty">没有可显示的矢量图层</div>';
       return;
     }
@@ -230,6 +252,7 @@
     const shown = rows.slice(0, MAX_ROWS);
 
     if (!shown.length) {
+      shownRows = [];
       body.innerHTML = '<div class="attr-empty">' +
         (filterText ? '没有匹配「' + escapeHtml(filterText) + '」的记录' : '没有记录') +
         '</div>';
@@ -264,25 +287,8 @@
       html += '<div class="attr-note">共 ' + rows.length + ' 条，已显示前 ' + MAX_ROWS +
         ' 条（用筛选缩小范围）</div>';
     }
+    shownRows = shown;
     body.innerHTML = html;
-
-    // 排序
-    body.querySelectorAll('th[data-sort]').forEach((th) => {
-      th.addEventListener('click', () => {
-        const key = th.dataset.sort;
-        if (sortKey === key) sortDesc = !sortDesc;
-        else { sortKey = key; sortDesc = false; }
-        renderBody();
-      });
-    });
-
-    // 双击飞行
-    body.querySelectorAll('tbody tr').forEach((tr) => {
-      tr.addEventListener('dblclick', () => {
-        const r = shown[parseInt(tr.dataset.i, 10)];
-        if (r && r.entity) flyToEntity(r.entity);
-      });
-    });
   }
 
   function flyToEntity(entity) {
@@ -318,19 +324,29 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  function sanitizeFilename(name, fallback) {
+    const s = String(name == null ? '' : name)
+      .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+      .replace(/\.{2,}/g, '_')
+      .replace(/^\.+/, '')
+      .replace(/[.\s]+$/, '')
+      .trim();
+    return s || fallback || 'export';
+  }
+
   function exportCsv() {
     if (!currentLayer || !currentRows.length) return;
     const rows = filteredRows();
     const fields = fieldNames(rows);
     const esc = (v) => {
       const s = v == null ? '' : String(v);
-      return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+      return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
     };
-    let out = fields.join(',') + '\n';
+    let out = fields.map(esc).join(',') + '\n';
     for (const r of rows) {
       out += fields.map((f) => esc(r.props[f])).join(',') + '\n';
     }
-    download(currentLayer.name + '.csv', '﻿' + out, 'text/csv;charset=utf-8');
+    download(sanitizeFilename(currentLayer.name, 'attributes') + '.csv', '\uFEFF' + out, 'text/csv;charset=utf-8');
     if (window.LE) window.LE.toast('已导出 ' + rows.length + ' 条属性为 CSV', 'ok', 2600);
   }
 
@@ -347,7 +363,7 @@
       });
     }
     const fc = { type: 'FeatureCollection', features: features };
-    download(currentLayer.name + '.geojson', JSON.stringify(fc, null, 2), 'application/geo+json');
+    download(sanitizeFilename(currentLayer.name, 'features') + '.geojson', JSON.stringify(fc, null, 2), 'application/geo+json');
     if (window.LE) window.LE.toast('已导出 ' + features.length + ' 个要素为 GeoJSON', 'ok', 2600);
   }
 
@@ -370,6 +386,7 @@
 
   function showForLayer(layer) {
     buildPanel();
+    if (filterTimer) { clearTimeout(filterTimer); filterTimer = null; }
     currentLayer = layer;
     sortKey = null;
     sortDesc = false;
@@ -393,6 +410,7 @@
       target = layers[0] || null;
     }
     if (!target) {
+      if (filterTimer) { clearTimeout(filterTimer); filterTimer = null; }
       panel.classList.remove('hidden');
       refreshLayerOptions();
       currentLayer = null;
@@ -404,6 +422,7 @@
   }
 
   function close() {
+    if (filterTimer) { clearTimeout(filterTimer); filterTimer = null; }
     if (panel) panel.classList.add('hidden');
   }
 
