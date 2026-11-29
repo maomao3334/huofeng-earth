@@ -2113,7 +2113,7 @@ html[data-theme="light"] .cesium-viewer-toolbar .cesium-button {
   width: 168px;
   height: 168px;
   transform: translateX(-50%);
-  background: url("../assets/huofeng-symbol.svg") center / contain no-repeat;
+  background: url("../assets/fire-emblem.jpg") center / contain no-repeat;
   opacity: .055;
   pointer-events: none;
   filter: saturate(.8);
