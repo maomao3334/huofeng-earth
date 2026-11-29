@@ -109,7 +109,7 @@
     // 只有配套文件没有主文件 → 标为不完整
     for (const g of groups) {
       g.complete = !!g.primary;
-      if (!g.primary && g.sidecars.has('shp')) {
+      if (!g.primary && (g.sidecars.has('dbf') || g.sidecars.has('shx'))) {
         // .shp 缺失但有 .shx/.dbf —— 无几何，不可导入
         g.incompleteReason = '缺少 .shp 几何文件';
       }

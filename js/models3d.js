@@ -42,6 +42,7 @@
     le: null,
     models: [],
   };
+  const ownedBlobUris = new Set();
 
   function getLE() {
     return state.le || window.LE;
@@ -477,12 +478,42 @@
       modelKind: isTileset ? 'tileset' : 'gltf',
       entity: null,
       tileset: null,
+      _removed: false,
+      onVisible: function (vis) {
+        const show = vis !== false;
+        if (this.entity) this.entity.show = show;
+        if (this.tileset && (typeof this.tileset.isDestroyed !== 'function' || !this.tileset.isDestroyed())) {
+          this.tileset.show = show;
+        }
+        if (viewer.scene && typeof viewer.scene.requestRender === 'function') {
+          viewer.scene.requestRender();
+        }
+      },
       remove: function () {
+        this._removed = true;
         try {
-          if (this.entity && viewer.entities.remove(this.entity)) return;
-          if (this.tileset) viewer.scene.primitives.remove(this.tileset);
+          if (this.entity && viewer.entities) {
+            viewer.entities.remove(this.entity);
+            this.entity = null;
+          }
+          if (this.tileset && viewer.scene && viewer.scene.primitives) {
+            if (typeof this.tileset.isDestroyed !== 'function' || !this.tileset.isDestroyed()) {
+              viewer.scene.primitives.remove(this.tileset);
+            }
+            this.tileset = null;
+          }
         } catch (err) {
           console.error('[LEModels] 删除模型失败', err);
+        } finally {
+          if (this.modelUri && ownedBlobUris.has(this.modelUri)) {
+            ownedBlobUris.delete(this.modelUri);
+            try { URL.revokeObjectURL(this.modelUri); } catch (_) {}
+          }
+          const idx = state.models.indexOf(this);
+          if (idx >= 0) state.models.splice(idx, 1);
+          if ((!viewer.isDestroyed || !viewer.isDestroyed()) && viewer.scene && typeof viewer.scene.requestRender === 'function') {
+            viewer.scene.requestRender();
+          }
         }
       },
       zoomTo: function () {
@@ -492,13 +523,34 @@
     });
 
     if (isTileset) {
-      const tileset = viewer.scene.primitives.add(new C.Cesium3DTileset({ url: opts.uri }));
-      entry.tileset = tileset;
-      if (opts.height) {
-        tileset.modelMatrix = C.Matrix4.fromTranslation(
-          C.Cartesian3.fromDegrees(lon, lat, Number(opts.height))
-        );
-      }
+      C.Cesium3DTileset.fromUrl(opts.uri).then(function (tileset) {
+        if (entry._removed || (viewer.isDestroyed && viewer.isDestroyed())) {
+          try {
+            if (tileset && (typeof tileset.isDestroyed !== 'function' || !tileset.isDestroyed())) {
+              tileset.destroy();
+            }
+          } catch (_) {}
+          return;
+        }
+        if (opts.height) {
+          tileset.modelMatrix = C.Matrix4.fromTranslation(
+            C.Cartesian3.fromDegrees(lon, lat, Number(opts.height))
+          );
+        }
+        tileset.show = entry.visible !== false;
+        viewer.scene.primitives.add(tileset);
+        entry.tileset = tileset;
+        if (viewer.scene && typeof viewer.scene.requestRender === 'function') {
+          viewer.scene.requestRender();
+        }
+      }).catch(function (err) {
+        console.error('[LEModels] 3D Tiles 加载失败', err);
+        toast('3D Tiles 加载失败：' + (err && err.message ? err.message : err), 'error', 6000);
+        if (!entry._removed) {
+          if (le && typeof le.removeLayer === 'function') le.removeLayer(entry.id);
+          else entry.remove();
+        }
+      });
     } else {
       const graphics = new C.ModelGraphics({
         uri: opts.uri,
@@ -521,7 +573,11 @@
         orientation: orientation,
         model: graphics,
       });
+      if (entry.visible === false) entity.show = false;
       entry.entity = entity;
+      if (viewer.scene && typeof viewer.scene.requestRender === 'function') {
+        viewer.scene.requestRender();
+      }
     }
 
     state.models.push(entry);
@@ -550,12 +606,19 @@
           const bounds = gltfBounds(ext === 'glb' ? buf : new TextDecoder('utf-8').decode(buf));
           const uri = URL.createObjectURL(file);
           const sizeHint = bounds ? boundsSize(bounds) : 0;
-          addModel({
-            name: baseOf(file.name),
-            uri: uri,
-            sizeHint: sizeHint,
-            clampToGround: true,
-          });
+          ownedBlobUris.add(uri);
+          try {
+            addModel({
+              name: baseOf(file.name),
+              uri: uri,
+              sizeHint: sizeHint,
+              clampToGround: true,
+            });
+          } catch (addErr) {
+            ownedBlobUris.delete(uri);
+            try { URL.revokeObjectURL(uri); } catch (_) {}
+            throw addErr;
+          }
           ok.push(file.name + '（glTF 模型，尺寸约 ' +
             (sizeHint ? Math.round(sizeHint) + ' 米' : '未知') + '）');
         } else if (ext === 'obj' || ext === 'stl') {
@@ -565,26 +628,22 @@
           const glb = writeGlb(geo.positions, geo.normals, geo.indices, { name: baseOf(file.name) });
           const uri = URL.createObjectURL(glb);
           const sizeHint = boundsSize({ min: minOf(geo.positions), max: maxOf(geo.positions) });
-          addModel({
-            name: baseOf(file.name),
-            uri: uri,
-            sizeHint: sizeHint,
-            clampToGround: true,
-          });
+          ownedBlobUris.add(uri);
+          try {
+            addModel({
+              name: baseOf(file.name),
+              uri: uri,
+              sizeHint: sizeHint,
+              clampToGround: true,
+            });
+          } catch (addErr) {
+            ownedBlobUris.delete(uri);
+            try { URL.revokeObjectURL(uri); } catch (_) {}
+            throw addErr;
+          }
           ok.push(file.name + '（已在浏览器里转成 glTF，' + geo.positions.length / 3 + ' 个顶点）');
         } else if (ext === 'json' && /tileset/i.test(file.name)) {
-          const text = await file.text();
-          const meta = tilesetMeta(text);
-          const uri = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
-          addModel({
-            name: baseOf(file.name),
-            uri: uri,
-            tileset: true,
-            lon: meta ? meta.lon : undefined,
-            lat: meta ? meta.lat : undefined,
-            clampToGround: false,
-          });
-          ok.push(file.name + '（3D Tiles 数据集）');
+          throw new Error('单个本地 tileset.json 无法解析相对瓦片资源（.b3dm/.glb 等），请使用「3D Tiles 目录挂载」（左侧「三维倾斜摄影 → 添加倾斜摄影目录」）加载整个目录');
         } else {
           throw new Error('不支持的模型格式：' + (ext ? '.' + ext : '未知'));
         }
