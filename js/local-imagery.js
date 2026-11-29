@@ -53,7 +53,9 @@
 
   const TILE_CACHE_LIMIT = 384;         // 最多缓存多少张已解码瓦片
   const TILE_CACHE_MAX_AGE = 120000;    // 已完成瓦片的存活时间（ms），超时清理
+  const TILE_CLEANUP_INTERVAL = 30000;  // 闲置缓存清理检查间隔（ms，缓存为空时自停）
   const IMG_CONCURRENCY = 8;            // 共享影像下载的最大并发（同源）
+  let cacheCleanupTimer = 0;
 
   /*
    * 【为什么自己排一个下载队列，而不是交给 Cesium 的 RequestScheduler】
@@ -167,6 +169,8 @@
   }
 
   function touchDone(url, entry) {
+    // 刷新命中时间戳，保证 Map 插入序与 entry.at 单调一致，cleanupAged() 才能安全 break。
+    if (entry) entry.at = Date.now();
     // Map 的 delete + set 把它挪到队尾 → 队头就是最久没用的。
     tileCache.done.delete(url);
     tileCache.done.set(url, entry);
@@ -177,7 +181,6 @@
       const oldest = tileCache.done.keys().next();
       if (oldest.done) break;
       const url = oldest.value;
-      const entry = tileCache.done.get(url);
       tileCache.done.delete(url);
       // 【为什么不 close()】ImageBitmap 一旦 close()，再拿它去 texImage2D 会抛异常。
       // Cesium 拿到图之后要过好几帧才建纹理，中间我们若淘汰并 close() 了它，
@@ -186,12 +189,29 @@
     }
   }
 
+  function stopCacheCleanupTimer() {
+    if (cacheCleanupTimer) {
+      clearTimeout(cacheCleanupTimer);
+      cacheCleanupTimer = 0;
+    }
+  }
+
+  function scheduleCacheCleanup() {
+    if (cacheCleanupTimer || tileCache.done.size === 0) return;
+    cacheCleanupTimer = setTimeout(function () {
+      cacheCleanupTimer = 0;
+      cleanupAged();
+      if (tileCache.done.size > 0) scheduleCacheCleanup();
+    }, TILE_CLEANUP_INTERVAL);
+  }
+
   function cleanupAged() {
     const now = Date.now();
     for (const [url, entry] of tileCache.done) {
       if (now - entry.at < TILE_CACHE_MAX_AGE) break;   // Map 有序，遇到没超时的就停
       tileCache.done.delete(url);
     }
+    if (tileCache.done.size === 0) stopCacheCleanupTimer();
   }
 
   /**
@@ -276,6 +296,8 @@
     if (hit) {
       touchDone(key, hit);
       tileCache.stats.hits++;
+      scheduleCacheCleanup();
+      requestSceneRender();
       return Promise.resolve(hit.image);
     }
 
@@ -298,7 +320,9 @@
         tileCache.inflight.delete(key);
         if (image) {
           touchDone(key, { image: image, at: Date.now() });
+          cleanupAged();
           evictIfNeeded();
+          scheduleCacheCleanup();
         }
         return image;
       },
@@ -325,6 +349,7 @@
 
   /** 清空共享瓦片缓存（画质切换 / 用户强制刷新时用）。 */
   function clearTileCache() {
+    stopCacheCleanupTimer();
     // 只丢引用，不 close()：可能还有 Cesium 纹理在等着上传它。
     tileCache.done.clear();
     tileCache.inflight.clear();
@@ -481,6 +506,11 @@
     if (state.le && state.le.status) state.le.status(msg);
   }
 
+  function requestSceneRender() {
+    const v = state.le && state.le.viewer;
+    if (v && !v.isDestroyed() && v.scene) v.scene.requestRender();
+  }
+
   function clamp(n, lo, hi) {
     return Math.max(lo, Math.min(hi, n));
   }
@@ -541,11 +571,36 @@
 
   async function fetchImage(url, signal) {
     try {
-      const res = await fetch(url, { cache: 'default', signal:signal });
-      if (!res.ok) return null;
+      const res = await fetch(url, { cache: 'default', signal: signal });
+      if (!res.ok || (signal && signal.aborted)) return null;
       const blob = await res.blob();
-      if (!blob || !blob.size) return null;
-      return await loadImage(blob);
+      if (!blob || !blob.size || (signal && signal.aborted)) return null;
+      if (typeof createImageBitmap === 'function') {
+        const supported =
+          C && C.Resource && typeof C.Resource.supportsImageBitmapOptions === 'function'
+            ? await C.Resource.supportsImageBitmapOptions().catch(function () { return false; })
+            : true;
+        if (signal && signal.aborted) return null;
+        if (supported) {
+          try {
+            const bmp = await createImageBitmap(blob, {
+              imageOrientation: 'flipY',
+              premultiplyAlpha: 'none',
+              colorSpaceConversion: 'default',
+            });
+            if (signal && signal.aborted) {
+              if (bmp && typeof bmp.close === 'function') bmp.close();
+              return null;
+            }
+            return bmp;
+          } catch (err) {
+            if (signal && signal.aborted) return null;
+          }
+        }
+      }
+      const img = await loadImage(blob);
+      if (signal && signal.aborted) return null;
+      return img;
     } catch (err) {
       return null;
     }
@@ -608,6 +663,7 @@
       if (tpl.indexOf('{z}') < 0) return Promise.resolve(blankTile());
       return fetchTile(ds, level, x, y, lifetime.signal)
         .then(function (img) {
+          if (!lifetime.signal.aborted) requestSceneRender();
           if (img) return img;
           // 该瓦片在这份数据里确实不存在（两种扩展名都没有）。
           // 返回**透明**瓦片而不是报错：图层正常出图，控制台也不会刷 404。
@@ -634,6 +690,7 @@
     if (state.loaded.has(id)) {
       const rec = state.loaded.get(id);
       if (rec.layer) rec.layer.show = true;
+      requestSceneRender();
       return rec;
     }
     const provider = createProvider(ds);
@@ -641,6 +698,7 @@
     const layer = viewer.imageryLayers.addImageryProvider(provider);
     layer.alpha = ds.opacity != null ? clamp(Number(ds.opacity), 0, 1) : 1;
     layer.show = true;
+    requestSceneRender();
     const entry = state.le.registerLayer({
       id: 'local-imagery-' + (ds.id || 'dataset'),
       name: '本地影像 · ' + (ds.name || ds.id || '未命名'),
@@ -689,6 +747,7 @@
       state.le.viewer.imageryLayers.remove(rec.layer, true);
       state.loaded.delete(id);
     }
+    requestSceneRender();
     refreshCard(id);
     refreshCount();
     if (!opts || opts.silent !== true) toast('已移除本地影像：' + (rec.ds.name || id), 'ok', 2400);
@@ -716,6 +775,7 @@
         if (rec.entry) window.LELayerOrder.addUser(rec.entry);
       }
       window.LELayerOrder.apply();
+      requestSceneRender();
       return;
     }
     for (const rec of state.loaded.values()) {
@@ -725,6 +785,7 @@
         } catch (err) { /* ignore */ }
       }
     }
+    requestSceneRender();
   }
 
   function refreshCount() {
@@ -734,9 +795,17 @@
     state.countNode.textContent = total ? (on ? on + '/' + total : String(total)) : '0';
   }
 
+  function escapeSelectorValue(val) {
+    const raw = String(val);
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+      return CSS.escape(raw);
+    }
+    return raw.replace(/["\\]/g, '\\$&');
+  }
+
   function cardFor(id) {
     if (!state.listNode) return null;
-    return state.listNode.querySelector('[data-local-imagery="' + id + '"]');
+    return state.listNode.querySelector('[data-local-imagery="' + escapeSelectorValue(id) + '"]');
   }
 
   function refreshCard(id) {

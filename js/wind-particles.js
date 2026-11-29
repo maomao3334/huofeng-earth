@@ -81,7 +81,7 @@
     materials: [],
     pointColors: [],
     bins: [],
-    preRender: null,
+    preUpdate: null,
     lastTick: 0,
     cursor: 0,
     sliceIndex: 0,
@@ -94,10 +94,13 @@
     updatesAtWindow: 0,
     frames: 0,
     fpsStart: 0,
+    lastPostRenderAt: 0,
     postRender: null,
     autoStart: false,
     pendingSync: 0,
     hooksInstalled: false,
+    primitiveHooksInstalled: false,
+    visibilityBound: false,
     bound: false,
     hiddenArrows: false,
     windKey: '',
@@ -146,12 +149,48 @@
     ];
   }
 
-  function binIndexFor(bins, speed) {
-    const edges = [2.14, 4.3, 6.45, 8.6, 10.76];
-    for (let i = 0; i < edges.length; i++) {
-      if (speed <= edges[i]) return Math.min(i, bins.length - 1);
+  function parseUpperBound(bin) {
+    if (!bin) return NaN;
+    if (typeof bin.max === 'number' && isFinite(bin.max)) return bin.max;
+    if (typeof bin.label === 'string') {
+      const s = bin.label.trim();
+      if (!s || /^[>≥]/.test(s)) return NaN;
+      const nums = s.match(/-?\d+(?:\.\d+)?/g);
+      if (nums && nums.length) {
+        const last = Number(nums[nums.length - 1]);
+        if (isFinite(last)) return last;
+      }
     }
-    return bins.length - 1;
+    return NaN;
+  }
+
+  function binIndexFor(bins, speed) {
+    if (!Array.isArray(bins) || !bins.length) return -1;
+    if (bins.length === 1) return 0;
+    const sp = Number(speed);
+    if (!isFinite(sp)) return 0;
+
+    let hasAllBounds = true;
+    for (let i = 0; i < bins.length - 1; i++) {
+      const bound = parseUpperBound(bins[i]);
+      if (!isFinite(bound)) {
+        hasAllBounds = false;
+        break;
+      }
+    }
+    if (hasAllBounds) {
+      for (let i = 0; i < bins.length - 1; i++) {
+        if (sp <= parseUpperBound(bins[i])) return i;
+      }
+      return bins.length - 1;
+    }
+
+    const minS = state.field && isFinite(state.field.minSpeed) ? state.field.minSpeed : 0;
+    const maxS = state.field && isFinite(state.field.maxSpeed) && state.field.maxSpeed > minS
+      ? state.field.maxSpeed
+      : 12;
+    const t = Math.max(0, Math.min(0.999999, (sp - minS) / Math.max(1e-6, maxS - minS)));
+    return Math.min(bins.length - 1, Math.floor(t * bins.length));
   }
 
   function makeColors() {
@@ -336,10 +375,10 @@
     if (p.point) {
       p.point.position = p.cart;
       const bin = binIndexFor(state.bins, sample.speed);
-      if (bin !== p.bin) {
+      if (bin >= 0 && bin < state.pointColors.length && bin !== p.bin) {
         p.bin = bin;
         p.point.color = state.pointColors[bin];
-        if (p.line) p.line.material = state.materials[bin];
+        if (p.line && bin < state.materials.length) p.line.material = state.materials[bin];
       }
     }
     if (!updateTrail) return;
@@ -480,6 +519,13 @@
 
   /** 每个 tick 全量更新所有粒子；尾迹在高密度时隔一个 tick 更新一次（约 10fps），
    *  降低 PolylineCollection 的整表重建次数。 */
+  function requestSceneRender() {
+    const v = state.le && state.le.viewer;
+    if (v && !v.isDestroyed() && v.scene) {
+      v.scene.requestRender();
+    }
+  }
+
   function step() {
     const field = state.field;
     if (!field || !state.running) return;
@@ -518,13 +564,15 @@
     state.tickCount += 1;
     const ms = performance.now() - t0;
     state.updateMsAvg = state.updateMsAvg ? state.updateMsAvg * 0.9 + ms * 0.1 : ms;
+    requestSceneRender();
   }
 
-  function onPreRender() {
-    if (!state.running) return;
+  function onPreUpdate() {
+    if (!state.running || document.hidden) return;
     const now = performance.now();
     if (!state.lastTick) {
       state.lastTick = now;
+      step();
       return;
     }
     if (now - state.lastTick < TICK_MS) return;
@@ -533,26 +581,37 @@
   }
 
   function onPostRender() {
+    if (!state.running || document.hidden) return;
+    const now = performance.now();
+    const scene = state.le && state.le.viewer && state.le.viewer.scene;
+    if (scene && scene.requestRenderMode && state.lastPostRenderAt && (now - state.lastPostRenderAt) > 250) {
+      state.fpsStart = now;
+      state.frames = 0;
+      state.updatesAtWindow = state.updates;
+      state.lastPostRenderAt = now;
+      return;
+    }
+    state.lastPostRenderAt = now;
     if (!state.fpsStart) {
-      state.fpsStart = performance.now();
+      state.fpsStart = now;
       state.updatesAtWindow = state.updates;
     }
     state.frames += 1;
-    const elapsed = performance.now() - state.fpsStart;
+    const elapsed = now - state.fpsStart;
     if (elapsed >= 1000) {
       state.fps = (state.frames * 1000) / elapsed;
       state.updateFps = ((state.updates - state.updatesAtWindow) * 1000) / elapsed;
       state.frames = 0;
       state.updatesAtWindow = state.updates;
-      state.fpsStart = performance.now();
+      state.fpsStart = now;
     }
   }
 
   function attachLoop() {
     const le = state.le;
     if (!le || !le.viewer) return;
-    if (!state.preRender) {
-      state.preRender = le.viewer.scene.preRender.addEventListener(onPreRender);
+    if (!state.preUpdate) {
+      state.preUpdate = le.viewer.scene.preUpdate.addEventListener(onPreUpdate);
     }
     if (!state.postRender) {
       state.postRender = le.viewer.scene.postRender.addEventListener(onPostRender);
@@ -560,13 +619,13 @@
   }
 
   function detachLoop() {
-    if (state.preRender) {
+    if (state.preUpdate) {
       try {
-        state.preRender();
+        state.preUpdate();
       } catch (err) {
         /* ignore */
       }
-      state.preRender = null;
+      state.preUpdate = null;
     }
     if (state.postRender) {
       try {
@@ -577,6 +636,7 @@
       state.postRender = null;
     }
     state.lastTick = 0;
+    state.lastPostRenderAt = 0;
     state.fps = 0;
     state.frames = 0;
     state.fpsStart = 0;
@@ -604,6 +664,7 @@
     try {
       if (typeof layer.setVisible === 'function' && !!layer.visible !== show) {
         layer.setVisible(show);
+        requestSceneRender();
       }
     } catch (err) {
       console.warn('[LEWindParticles] 箭头显隐切换失败', err);
@@ -651,7 +712,10 @@
   function recreateKeepingLoop(count) {
     const wasRunning = state.running;
     destroyCollections();
-    if (!wasRunning) return;
+    if (!wasRunning) {
+      requestSceneRender();
+      return;
+    }
     createCollections(count);
     state.lastTick = 0;
     state.tickCount = 0;
@@ -659,46 +723,82 @@
     state.sliceIndex = 0;
     state.running = state.count > 0;
     updateUI();
+    requestSceneRender();
   }
 
   function installHooks() {
     const W = window.LEWindninja;
-    if (!W || state.hooksInstalled) return;
-    state.hooksInstalled = true;
-    const origShow = W.showScene;
-    if (typeof origShow === 'function') {
-      W.showScene = function () {
-        const args = arguments;
-        const result = origShow.apply(W, args);
-        if (result && typeof result.then === 'function') {
-          return result.then(
-            (value) => {
-              scheduleSync();
-              return value;
-            },
-            (err) => {
-              throw err;
-            }
-          );
-        }
-        scheduleSync();
-        return result;
+    if (W && !state.hooksInstalled) {
+      state.hooksInstalled = true;
+      const hookSyncMethod = function (methodName) {
+        const orig = W[methodName];
+        if (typeof orig !== 'function') return;
+        W[methodName] = function () {
+          const result = orig.apply(W, arguments);
+          const onDone = function () {
+            scheduleSync();
+            syncWindWatch();
+            requestSceneRender();
+          };
+          if (result && typeof result.then === 'function') {
+            return result.then(
+              (value) => {
+                onDone();
+                return value;
+              },
+              (err) => {
+                throw err;
+              }
+            );
+          }
+          onDone();
+          return result;
+        };
       };
+      hookSyncMethod('showScene');
+      hookSyncMethod('load');
+      hookSyncMethod('loadUrl');
+      hookSyncMethod('loadUrls');
+      hookSyncMethod('loadFiles');
+      hookSyncMethod('restoreProjectState');
+
+      const origClear = W.clear;
+      if (typeof origClear === 'function') {
+        W.clear = function () {
+          const result = origClear.apply(W, arguments);
+          try {
+            state.field = null;
+            state.fieldKey = '';
+            state.windKey = '';
+            stopInternal(false);
+            stopWindWatch();
+            updateNote('风场已清除');
+            requestSceneRender();
+          } catch (err) {
+            /* ignore */
+          }
+          return result;
+        };
+      }
     }
-    const origClear = W.clear;
-    if (typeof origClear === 'function') {
-      W.clear = function () {
-        const result = origClear.apply(W, arguments);
-        try {
-          state.field = null;
-          state.fieldKey = '';
-          stopInternal(false);
-          updateNote('风场已清除');
-        } catch (err) {
-          /* ignore */
+
+    const scene = state.le && state.le.viewer && state.le.viewer.scene;
+    if (scene && scene.primitives && !state.primitiveHooksInstalled) {
+      state.primitiveHooksInstalled = true;
+      const onPrimitiveChanged = () => {
+        if (hasActiveWind()) {
+          pollWindStats();
+          syncWindWatch();
+        } else if (!state.field) {
+          stopWindWatch();
         }
-        return result;
       };
+      try {
+        scene.primitives.primitiveAdded.addEventListener(onPrimitiveChanged);
+        scene.primitives.primitiveRemoved.addEventListener(onPrimitiveChanged);
+      } catch (err) {
+        /* ignore */
+      }
     }
   }
 
@@ -744,7 +844,10 @@
     state.respawns = 0;
     attachLoop();
     applyArrowVisibility();
+    startNoteTimer();
+    syncWindWatch();
     updateUI();
+    requestSceneRender();
     if (typeof state.le.status === 'function') {
       state.le.status(
         '风场粒子：' +
@@ -757,6 +860,7 @@
 
   function stopInternal(update) {
     detachLoop();
+    stopNoteTimer();
     destroyCollections();
     state.running = false;
     state.updates = 0;
@@ -764,6 +868,7 @@
     state.updateMsAvg = 0;
     state.cursor = 0;
     state.sliceIndex = 0;
+    requestSceneRender();
     if (update !== false) {
       updateUI();
       if (state.le && typeof state.le.status === 'function') state.le.status('风场粒子已停止');
@@ -891,45 +996,107 @@
       btn.classList.toggle('tool-active', btn.getAttribute('data-windmode') === state.mode);
     });
     updateNote();
-    updateNote();
   }
 
-  function updateStatsLoop() {
-    if (!state.le || state.noteTimer) return;
+  function stopNoteTimer() {
+    if (state.noteTimer) {
+      clearInterval(state.noteTimer);
+      state.noteTimer = 0;
+    }
+  }
+
+  function startNoteTimer() {
+    if (!state.le || !state.running || document.hidden || state.noteTimer) return;
     state.noteTimer = setInterval(() => {
-      if (state.running) updateNote();
+      if (!state.running || document.hidden) {
+        stopNoteTimer();
+        return;
+      }
+      updateNote();
     }, 1000);
   }
 
-  /** 轮询 WindNinja 当前场景：覆盖 ?windninja / 目录选择 / 场景切换等所有加载路径
-   *  （windninja.js 内部直接调用闭包 showScene，公开 API 包装无法全部覆盖）。 */
-  function startWindWatch() {
-    if (state.windWatchTimer) return;
-    const poll = () => {
-      const W = window.LEWindninja;
-      if (!W || typeof W.getStats !== 'function') return;
-      let stats = null;
-      try {
-        stats = W.getStats();
-      } catch (err) {
-        return;
+  function hasActiveWind() {
+    if (state.field) return true;
+    const W = window.LEWindninja;
+    if (!W || typeof W.getStats !== 'function') return false;
+    try {
+      const st = W.getStats();
+      return !!(st && (st.scenes > 0 || st.arrowCount > 0));
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function stopWindWatch() {
+    if (state.windWatchTimer) {
+      clearInterval(state.windWatchTimer);
+      state.windWatchTimer = 0;
+    }
+  }
+
+  function pollWindStats() {
+    if (document.hidden || !hasActiveWind()) {
+      stopWindWatch();
+      return;
+    }
+    const W = window.LEWindninja;
+    if (!W || typeof W.getStats !== 'function') return;
+    let stats = null;
+    try {
+      stats = W.getStats();
+    } catch (err) {
+      return;
+    }
+    if (!stats) return;
+    const key = [
+      stats.label,
+      stats.index,
+      stats.grid ? stats.grid.ncols + 'x' + stats.grid.nrows : '',
+      stats.step,
+      stats.arrowCount,
+      stats.source,
+    ].join('|');
+    if (key !== state.windKey) {
+      state.windKey = key;
+      scheduleSync();
+    }
+  }
+
+  /** 仅在存在风场且页面可见时轮询 WindNinja 场景变化（空闲/隐藏时自动停止）。 */
+  function syncWindWatch() {
+    if (document.hidden || !hasActiveWind()) {
+      stopWindWatch();
+      return;
+    }
+    if (!state.windWatchTimer) {
+      pollWindStats();
+      if (!document.hidden && hasActiveWind() && !state.windWatchTimer) {
+        state.windWatchTimer = setInterval(pollWindStats, 600);
       }
-      if (!stats) return;
-      const key = [
-        stats.label,
-        stats.index,
-        stats.grid ? stats.grid.ncols + 'x' + stats.grid.nrows : '',
-        stats.step,
-        stats.arrowCount,
-        stats.source,
-      ].join('|');
-      if (key !== state.windKey) {
-        state.windKey = key;
-        scheduleSync();
+    }
+  }
+
+  function bindVisibility() {
+    if (state.visibilityBound) return;
+    state.visibilityBound = true;
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        stopNoteTimer();
+        stopWindWatch();
+      } else {
+        syncWindWatch();
+        if (state.running) {
+          state.lastTick = 0;
+          state.fpsStart = 0;
+          state.frames = 0;
+          state.lastPostRenderAt = 0;
+          startNoteTimer();
+          updateNote();
+          requestSceneRender();
+        }
       }
-    };
-    poll();
-    state.windWatchTimer = setInterval(poll, 600);
+    });
   }
 
   function bindUI() {
@@ -992,12 +1159,12 @@
     state.trailSegments = DEFAULT_TRAIL[state.densityName] || 4;
     installHooks();
     bindUI();
+    bindVisibility();
     makeColors();
     applyUrlParams();
     updateUI();
     scheduleSync();
-    startWindWatch();
-    updateStatsLoop();
+    syncWindWatch();
     return true;
   }
 

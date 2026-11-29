@@ -72,6 +72,9 @@
 
   /* ---------------------------- Viewer 初始化 ---------------------------- */
 
+  const bootParams = new URLSearchParams(location.search);
+  const continuousRender = (bootParams.get('render') || '').toLowerCase() === 'continuous';
+
   const viewer = new C.Viewer('viewer', {
     baseLayer: false,
     terrainProvider: new C.EllipsoidTerrainProvider(),
@@ -86,11 +89,18 @@
     infoBox: false,
     selectionIndicator: false,
     shouldAnimate: false,
-    requestRenderMode: false,
+    requestRenderMode: !continuousRender,
+    maximumRenderTimeChange: Infinity,
     contextOptions: { webgl: { alpha: false, antialias: true } },
   });
 
   const scene = viewer.scene;
+
+  function requestRender() {
+    if (viewer && !viewer.isDestroyed() && scene) {
+      scene.requestRender();
+    }
+  }
 
   // 渲染循环异常时把完整堆栈打到控制台，便于定位（Cesium 默认只弹面板）
   try {
@@ -207,15 +217,18 @@
       if (entry.imageryLayer) entry.imageryLayer.show = entry.visible;
       if (entry.onVisible) entry.onVisible(entry.visible);
       refreshLayers();
+      requestRender();
     };
 
     entry.setOpacity = function (alpha) {
       if (entry.imageryLayer) entry.imageryLayer.alpha = Math.max(0, Math.min(1, alpha));
+      requestRender();
     };
 
     state.layers.set(entry.id, entry);
     if (entry.datasource && entry.visible === false) entry.datasource.show = false;
     refreshLayers();
+    requestRender();
     return entry;
   }
 
@@ -229,6 +242,7 @@
     }
     state.layers.delete(id);
     refreshLayers();
+    requestRender();
   }
 
   function listLayers() {
@@ -247,14 +261,17 @@
     if (!target) return;
     if (target.rectangle) {
       viewer.camera.flyTo({ destination: target.rectangle, duration: 1.6 });
+      requestRender();
       return;
     }
     if (target instanceof C.Entity) {
       viewer.flyTo(target, { duration: 1.6 }).catch(() => {});
+      requestRender();
       return;
     }
     if (target.datasource) {
       viewer.flyTo(target.datasource, { duration: 1.6 }).catch(() => {});
+      requestRender();
       return;
     }
     const height = target.height != null ? target.height : 2500;
@@ -267,6 +284,7 @@
         }
       : undefined;
     viewer.camera.flyTo({ destination: dest, orientation, duration: target.duration || 1.6 });
+    requestRender();
   }
 
   function flyHome() {
@@ -274,6 +292,7 @@
       destination: C.Cartesian3.fromDegrees(105, 32, 2.0e7),
       duration: 1.4,
     });
+    requestRender();
   }
 
   let is2D = false;
@@ -283,6 +302,7 @@
     else scene.morphTo3D(1.0);
     const btn = byId('btn-2d');
     if (btn) btn.textContent = is2D ? '3D' : '2D';
+    requestRender();
   }
 
   let selectedEntity = null;
@@ -386,6 +406,7 @@
       });
       state.samples.countriesDraped = true;
       console.debug('[main] 110m 国界已贴地：' + n + ' 条折线');
+      if (n > 0) requestRender();
       return n;
     } catch (err) {
       console.warn('[main] 110m 国界贴地失败', err);
@@ -421,7 +442,10 @@
       if (!window.LEImports || typeof LEImports.redrapeDrapedDataSources !== 'function') return;
       try {
         const n = LEImports.redrapeDrapedDataSources('settle', 'mesh');
-        if (n) console.debug('[main] 国界按渲染网格重新贴地：' + n + ' 条折线');
+        if (n) {
+          console.debug('[main] 国界按渲染网格重新贴地：' + n + ' 条折线');
+          requestRender();
+        }
       } catch (err) {
         console.debug('[main] 国界重贴地失败', err);
       }
@@ -440,7 +464,8 @@
     };
 
     const onProgress = function (e) {
-      if (e && e.queueLength) settled = false;
+      const q = typeof e === 'number' ? e : (e && e.queueLength);
+      if (q > 0) settled = false;
       else onSettled();
     };
 
@@ -456,7 +481,10 @@
           typeof LEImports.tickDrapedDataSources === 'function') {
         try {
           const changed = LEImports.tickDrapedDataSources(2);
-          if (changed) console.debug('[main] DEM 到位，重新贴地 ' + changed + ' 组国界');
+          if (changed) {
+            console.debug('[main] DEM 到位，重新贴地 ' + changed + ' 组国界');
+            requestRender();
+          }
         } catch (err) {
           /* ignore */
         }
@@ -482,12 +510,16 @@
     const orig = T.setExaggeration;
     T.setExaggeration = function (value) {
       const r = orig.apply(this, arguments);
+      requestRender();
       // setExaggeration 内部是节流重建（EXAG_REBUILD_DELAY），延迟后重算
       setTimeout(function () {
         if (!window.LEImports || typeof LEImports.redrapeDrapedDataSources !== 'function') return;
         try {
           const n = LEImports.redrapeDrapedDataSources('rebuild', 'analytic');
-          if (n) console.debug('[main] 地形重建后重新贴地：' + n + ' 条折线');
+          if (n) {
+            console.debug('[main] 地形重建后重新贴地：' + n + ' 条折线');
+            requestRender();
+          }
         } catch (err) {
           console.debug('[main] 重建后重贴地失败', err);
         }
@@ -631,12 +663,252 @@
     });
   }
 
+  /* ---------------------------- 按需渲染同步 ---------------------------- */
+
+  function bindRenderModeSync() {
+    if (scene.__leRenderSyncBound) return;
+    scene.__leRenderSyncBound = true;
+
+    const entityUnsubs = new WeakMap();
+    const watchEntity = (ent) => {
+      if (!ent || !ent.definitionChanged || entityUnsubs.has(ent)) return;
+      const unsub = ent.definitionChanged.addEventListener(requestRender);
+      entityUnsubs.set(ent, unsub);
+    };
+    const unwatchEntity = (ent) => {
+      const unsub = ent && entityUnsubs.get(ent);
+      if (typeof unsub === 'function') {
+        try {
+          unsub();
+        } catch (err) {
+          /* ignore */
+        }
+      }
+      if (ent) entityUnsubs.delete(ent);
+    };
+
+    try {
+      viewer.entities.collectionChanged.addEventListener((collection, added, removed, changed) => {
+        if (added && added.length) {
+          for (let i = 0; i < added.length; i++) watchEntity(added[i]);
+        }
+        if (removed && removed.length) {
+          for (let i = 0; i < removed.length; i++) unwatchEntity(removed[i]);
+        }
+        if ((added && added.length) || (removed && removed.length) || (changed && changed.length)) {
+          requestRender();
+        }
+      });
+    } catch (err) {
+      console.debug('[main] entities collectionChanged 监听失败', err);
+    }
+
+    const dsUnsubs = new WeakMap();
+    const watchDataSource = (ds) => {
+      if (!ds || dsUnsubs.has(ds)) return;
+      const unsubs = [];
+      try {
+        if (ds.changedEvent && typeof ds.changedEvent.addEventListener === 'function') {
+          unsubs.push(ds.changedEvent.addEventListener(requestRender));
+        }
+        if (ds.entities && ds.entities.collectionChanged &&
+            typeof ds.entities.collectionChanged.addEventListener === 'function') {
+          const isMarkers = ds.name === '标记点';
+          if (isMarkers && Array.isArray(ds.entities.values)) {
+            for (let i = 0; i < ds.entities.values.length; i++) watchEntity(ds.entities.values[i]);
+          }
+          unsubs.push(
+            ds.entities.collectionChanged.addEventListener((collection, added, removed, changed) => {
+              if (isMarkers) {
+                if (added && added.length) {
+                  for (let i = 0; i < added.length; i++) watchEntity(added[i]);
+                }
+                if (removed && removed.length) {
+                  for (let i = 0; i < removed.length; i++) unwatchEntity(removed[i]);
+                }
+              }
+              if ((added && added.length) || (removed && removed.length) || (changed && changed.length)) {
+                requestRender();
+              }
+            })
+          );
+        }
+      } catch (err) {
+        /* ignore */
+      }
+      dsUnsubs.set(ds, unsubs);
+    };
+    const unwatchDataSource = (ds) => {
+      const unsubs = ds && dsUnsubs.get(ds);
+      if (Array.isArray(unsubs)) {
+        for (let i = 0; i < unsubs.length; i++) {
+          if (typeof unsubs[i] === 'function') {
+            try {
+              unsubs[i]();
+            } catch (err) {
+              /* ignore */
+            }
+          }
+        }
+      }
+      if (ds) dsUnsubs.delete(ds);
+    };
+
+    try {
+      for (let i = 0; i < viewer.dataSources.length; i++) {
+        watchDataSource(viewer.dataSources.get(i));
+      }
+      viewer.dataSources.dataSourceAdded.addEventListener((col, ds) => {
+        watchDataSource(ds);
+        requestRender();
+      });
+      viewer.dataSources.dataSourceRemoved.addEventListener((col, ds) => {
+        unwatchDataSource(ds);
+        requestRender();
+      });
+      if (viewer.dataSources.dataSourceMoved) {
+        viewer.dataSources.dataSourceMoved.addEventListener(requestRender);
+      }
+    } catch (err) {
+      console.debug('[main] dataSources 监听失败', err);
+    }
+
+    try {
+      if (scene.primitives) {
+        scene.primitives.primitiveAdded.addEventListener(requestRender);
+        scene.primitives.primitiveRemoved.addEventListener(requestRender);
+      }
+      if (scene.groundPrimitives) {
+        scene.groundPrimitives.primitiveAdded.addEventListener(requestRender);
+        scene.groundPrimitives.primitiveRemoved.addEventListener(requestRender);
+      }
+    } catch (err) {
+      console.debug('[main] primitives 监听失败', err);
+    }
+
+    // 零分配标量脏检查：覆盖非 M4 模块对灯光、透明度和时钟的直接修改
+    let prevLighting = scene.globe.enableLighting;
+    let prevGlobeShow = scene.globe.show;
+    let prevLight = scene.light;
+    let prevResScale = viewer.resolutionScale;
+    let prevSse = scene.globe.maximumScreenSpaceError;
+    let prevClockDay = viewer.clock && viewer.clock.currentTime ? viewer.clock.currentTime.dayNumber : 0;
+    let prevClockSec = viewer.clock && viewer.clock.currentTime ? viewer.clock.currentTime.secondsOfDay : 0;
+    const prevAlphas = [];
+    const prevDsShow = [];
+
+    try {
+      scene.preUpdate.addEventListener(() => {
+        if (!scene.requestRenderMode) return;
+        let dirty = false;
+        const globe = scene.globe;
+        if (globe) {
+          if (globe.enableLighting !== prevLighting) {
+            prevLighting = globe.enableLighting;
+            dirty = true;
+          }
+          if (globe.show !== prevGlobeShow) {
+            prevGlobeShow = globe.show;
+            dirty = true;
+          }
+          if (globe.maximumScreenSpaceError !== prevSse) {
+            prevSse = globe.maximumScreenSpaceError;
+            dirty = true;
+          }
+        }
+        if (scene.light !== prevLight) {
+          prevLight = scene.light;
+          dirty = true;
+        }
+        if (viewer.resolutionScale !== prevResScale) {
+          prevResScale = viewer.resolutionScale;
+          dirty = true;
+        }
+        const clock = viewer.clock;
+        if (clock) {
+          if (clock.shouldAnimate) dirty = true;
+          const ct = clock.currentTime;
+          if (ct && (ct.dayNumber !== prevClockDay || ct.secondsOfDay !== prevClockSec)) {
+            prevClockDay = ct.dayNumber;
+            prevClockSec = ct.secondsOfDay;
+            dirty = true;
+          }
+        }
+        const layers = viewer.imageryLayers;
+        if (layers) {
+          const n = layers.length;
+          if (prevAlphas.length !== n) {
+            prevAlphas.length = n;
+            dirty = true;
+          }
+          for (let i = 0; i < n; i++) {
+            const a = layers.get(i).alpha;
+            if (a !== prevAlphas[i]) {
+              prevAlphas[i] = a;
+              dirty = true;
+            }
+          }
+        }
+        const dss = viewer.dataSources;
+        if (dss) {
+          const m = dss.length;
+          if (prevDsShow.length !== m) {
+            prevDsShow.length = m;
+            dirty = true;
+          }
+          for (let i = 0; i < m; i++) {
+            const s = dss.get(i).show;
+            if (s !== prevDsShow[i]) {
+              prevDsShow[i] = s;
+              dirty = true;
+            }
+          }
+        }
+        if (dirty) requestRender();
+      });
+    } catch (err) {
+      console.debug('[main] preUpdate 标量检查失败', err);
+    }
+
+    document.addEventListener('lekml-timeline', (ev) => {
+      const detail = ev && ev.detail;
+      const ctrl = detail && detail.controller;
+      if (ctrl && typeof ctrl.onChange === 'function' && !ctrl.__leRenderHooked) {
+        ctrl.__leRenderHooked = true;
+        try {
+          ctrl.onChange(requestRender);
+        } catch (err) {
+          /* ignore */
+        }
+      }
+      requestRender();
+    });
+  }
+
+  function wrapLayerStyleRender() {
+    const LS = window.LELayerStyle;
+    if (!LS || LS.__leRenderWrapped) return;
+    LS.__leRenderWrapped = true;
+    const methods = ['apply', 'reset', 'classify', 'setRule', 'labelBy', 'repaintVector'];
+    for (let i = 0; i < methods.length; i++) {
+      const name = methods[i];
+      const orig = LS[name];
+      if (typeof orig !== 'function') continue;
+      LS[name] = function () {
+        const res = orig.apply(this, arguments);
+        requestRender();
+        return res;
+      };
+    }
+  }
+
   /* ------------------------------- 全局 API ------------------------------- */
 
   const LE = {
     Cesium: C,
     viewer,
     scene,
+    requestRender,
     state,
     status,
     setStatus: (text) => status(text),
@@ -698,6 +970,7 @@
 
   async function boot() {
     setLoading(true, '正在加载本地底图…');
+    bindRenderModeSync();
     addLocalBaseImage();
     bindChromeEvents();
     bindViewerEvents();
@@ -737,6 +1010,7 @@
     bindBorderRedrapeOnRebuild();
 
     initModules();
+    wrapLayerStyleRender();
 
     // 挂上性能调度器（探测设备、应用档位、实时帧率自动降级）
     if (window.LEPerf && typeof window.LEPerf.init === 'function') {
@@ -821,6 +1095,7 @@
     setLoading(false);
     status('就绪 · 完全离线运行（拖放数据或点击“打开数据”）');
     setCoords(null, null, null);
+    requestRender();
     document.dispatchEvent(new CustomEvent('local-earth-ready', { detail: LE }));
   }
 

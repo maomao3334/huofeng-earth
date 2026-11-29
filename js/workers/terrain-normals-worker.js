@@ -20,9 +20,9 @@
  *
  * 【协议】
  *   主线程 postMessage:
- *     { id, heights: Float32Array, W, H, rect: {west,south,east,north} }
+ *     { id, heights: Float32Array, normals?: Uint8Array, W, H, rect: {west,south,east,north} }
  *   worker 回 postMessage:
- *     { id, normals: Float32Array(W*H*2) }   ← oct 编码后的 x/y（0..255 整数）
+ *     { id, normals: Uint8Array(W*H*2), heights: Float32Array }   ← oct 编码后的 x/y（0..255 整数）
  *
  * 裙边（edgeConcat）法线在主线程补，因为它只是「复制来源格点的法线」，
  * 一次 O(边长) 的循环，留在主线程更简单。
@@ -43,11 +43,15 @@ function toSNorm(v) {
 
 /**
  * 与 Cesium 内部 octEncodeInRange + octPackFloat 一致。
- * 返回 SNORM 量化后的八面体编码（x/y 为 0..255 整数）。
+ * 将 SNORM 量化后的八面体编码（x/y 为 0..255 整数）直接写入 outXY[offset..offset+1]。
  */
-function octEncode(x, y, z) {
+function octEncode(x, y, z, outXY, offset) {
   var len = Math.abs(x) + Math.abs(y) + Math.abs(z);
-  if (!(len > 0)) return { x: 0, y: 0 };
+  if (!(len > 0)) {
+    outXY[offset] = 0;
+    outXY[offset + 1] = 0;
+    return;
+  }
   var px = x / len;
   var py = y / len;
   if (z < 0) {
@@ -58,7 +62,8 @@ function octEncode(x, y, z) {
     px = (1 - ax) * sx;
     py = (1 - ay) * sy;
   }
-  return { x: toSNorm(px), y: toSNorm(py) };
+  outXY[offset] = toSNorm(px);
+  outXY[offset + 1] = toSNorm(py);
 }
 
 /**
@@ -146,10 +151,7 @@ function computeVertexNormals(heights, W, H, rect, outXY) {
         ny /= len;
         nz /= len;
       }
-      var enc = octEncode(nx, ny, nz);
-      var o = (row + nr) * 2;
-      outXY[o] = enc.x;
-      outXY[o + 1] = enc.y;
+      octEncode(nx, ny, nz, outXY, (row + nr) * 2);
 
       // 递推到下一列的 cos(lon) / sin(lon)
       var nc = cosLon * cosDLon - sinLon * sinDLon;
@@ -167,10 +169,17 @@ self.onmessage = function (ev) {
     var heights = msg.heights;
     var W = msg.W;
     var H = msg.H;
-    var normals = new Float32Array(W * H * 2);
+    var need = W * H * 2;
+    var normals = msg.normals instanceof Uint8Array && msg.normals.length >= need
+      ? msg.normals
+      : new Uint8Array(need);
     computeVertexNormals(heights, W, H, msg.rect, normals);
-    // 传回时连同 heights 一起转移所有权，避免再拷一次
-    self.postMessage({ id: id, normals: normals }, [normals.buffer]);
+    // 传回时连同 heights 一起转移所有权，避免再拷一次（供主线程缓冲复用）
+    var xfer = [normals.buffer];
+    if (heights && heights.buffer && heights.buffer !== normals.buffer) {
+      xfer.push(heights.buffer);
+    }
+    self.postMessage({ id: id, normals: normals, heights: heights }, xfer);
   } catch (err) {
     self.postMessage({ id: id, error: String((err && err.message) || err) });
   }
