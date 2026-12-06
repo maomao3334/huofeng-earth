@@ -32,6 +32,7 @@
     const ext = extOf(file && file.name);
     if (ext === 'kml' || ext === 'kmz') return 'vector';
     if (ext === 'tif' || ext === 'tiff' || ext === 'gtiff') return 'raster';
+    if (window.LEImageryFormats && window.LEImageryFormats.canHandleExt(ext, file && file.name)) return 'raster';
     if (!window.LEFormats) return 'unknown';
     const kind = window.LEFormats.detect(file && file.name, null);
     if (kind === 'shapefile' || kind === 'gpkg' || kind === 'geojson' || kind === 'csv' ||
@@ -725,13 +726,75 @@
       depth = Math.max(0, depth - 1);
       if (depth === 0) overlay.classList.add('hidden');
     });
+    /**
+     * 递归收集拖入的文件与文件夹（必须在 drop 同步栈内先提取 webkitGetAsEntry）。
+     */
+    async function readEntryRecursive(entry, prefix, out) {
+      if (!entry) return;
+      if (entry.isFile) {
+        await new Promise((resolve) => {
+          entry.file(
+            (f) => {
+              if (f) {
+                try {
+                  Object.defineProperty(f, 'relativePath', {
+                    value: prefix + f.name,
+                    configurable: true,
+                  });
+                } catch (_) { /* ignore */ }
+                out.push(f);
+              }
+              resolve();
+            },
+            () => resolve()
+          );
+        });
+        return;
+      }
+      if (entry.isDirectory) {
+        const reader = entry.createReader();
+        const children = [];
+        while (true) {
+          const batch = await new Promise((resolve) => {
+            reader.readEntries((list) => resolve(list || []), () => resolve([]));
+          });
+          if (!batch.length) break;
+          for (const c of batch) children.push(c);
+        }
+        const nextPrefix = prefix + entry.name + '/';
+        for (const child of children) {
+          await readEntryRecursive(child, nextPrefix, out);
+        }
+      }
+    }
+
     window.addEventListener('drop', (ev) => {
       if (!hasFiles(ev)) return;
       ev.preventDefault();
       depth = 0;
       overlay.classList.add('hidden');
-      const files = ev.dataTransfer.files;
-      if (files && files.length) importFiles(files, le);
+      // 同步阶段立即提取 entries 与 rawFiles（跨微任务后 dataTransfer 会被清空）
+      const rawFiles = Array.from(ev.dataTransfer.files || []);
+      const items = ev.dataTransfer.items ? Array.from(ev.dataTransfer.items) : [];
+      const entries = [];
+      for (const it of items) {
+        if (it && typeof it.webkitGetAsEntry === 'function') {
+          const ent = it.webkitGetAsEntry();
+          if (ent) entries.push(ent);
+        }
+      }
+      if (entries.length) {
+        (async () => {
+          const collected = [];
+          for (const ent of entries) {
+            await readEntryRecursive(ent, '', collected);
+          }
+          if (collected.length) importFiles(collected, le);
+          else if (rawFiles.length) importFiles(rawFiles, le);
+        })();
+      } else if (rawFiles.length) {
+        importFiles(rawFiles, le);
+      }
     });
   }
 

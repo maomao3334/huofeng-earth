@@ -100,33 +100,39 @@
     const head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
     const src = makeSource(file);
 
-    // --- GeoTIFF 魔数 ---
+    // --- GeoTIFF / BigTIFF 魔数（支持 LE/BE 经典 TIFF v42 与 BigTIFF v43）---
     const le = head[0] === 0x49 && head[1] === 0x49;
     const be = head[0] === 0x4D && head[1] === 0x4D;
-    if ((le || be) && head[2] === 0x2A && head[3] === 0x00) {
+    const isClassicTiff = (le && head[2] === 0x2A && head[3] === 0x00) ||
+                          (be && head[2] === 0x00 && head[3] === 0x2A);
+    const isBigTiff = (le && head[2] === 0x2B && head[3] === 0x00) ||
+                      (be && head[2] === 0x00 && head[3] === 0x2B);
+    if (isClassicTiff || isBigTiff) {
       const info = await probeGeotiff(file);
-      if (info) return info;
-    }
-    // BigTIFF
-    if ((le || be) && head[2] === 0x2B && head[3] === 0x00) {
-      return {
-        kind: 'geotiff', bigtiff: true, name: file.name, size: file.size,
-        georeferenced: false, note: 'BigTIFF 格式',
-      };
+      if (info) {
+        if (isBigTiff) info.bigtiff = true;
+        return info;
+      }
     }
 
-    // --- HGT（SRTM）---
-    if (ext === 'hgt') {
-      const side = Math.round(Math.sqrt(file.size));
+    // --- HGT（SRTM，2 字节大端 Int16，文件名 N25E102.hgt 自动定位）---
+    if (ext === 'hgt' || /\.hgt\.gz$/i.test(String(file.name || ''))) {
+      const side = ext === 'hgt' ? Math.round(Math.sqrt(file.size / 2)) : null;
+      const nb = window.LEImageryFormats && window.LEImageryFormats.boundsFromFileName(file.name);
+      const geo = nb
+        ? { west: nb.west, south: nb.south, east: nb.east, north: nb.north, source: nb.source }
+        : (opts.hgtCol != null || opts.hgtRow != null
+          ? { west: -180 + 360 * (Number(opts.hgtCol) || 0), south: 60 - 360 * (Number(opts.hgtRow) || 0),
+              east: -180 + 360 * ((Number(opts.hgtCol) || 0) + 1),
+              north: 60 - 360 * ((Number(opts.hgtRow) || 0) + 1),
+              source: 'hgt（按行列号定位）' }
+          : null);
       return {
         kind: 'hgt', name: file.name, size: file.size,
         width: side, height: side,
-        georeferenced: true,
-        geo: { west: -180 + 360 * (Number(opts.hgtCol) || 0), south: 60 - 360 * (Number(opts.hgtRow) || 0),
-               east: -180 + 360 * ((Number(opts.hgtCol) || 0) + 1),
-               north: 60 - 360 * ((Number(opts.hgtRow) || 0) + 1),
-               source: 'hgt（按文件名行列号定位）' },
-        note: 'SRTM HGT，需要知道它在 1°×1° 网格里的行列号',
+        georeferenced: !!geo,
+        geo,
+        note: geo ? 'SRTM HGT 高程' : 'SRTM HGT 缺少标准经纬度文件名（如 N25E102.hgt）',
       };
     }
 
@@ -156,6 +162,12 @@
     if (ext === 'pgm' || ext === 'ppm' || ext === 'pnm') {
       const p = await probeNetpbm(src);
       if (p) return Object.assign({ name: file.name, size: file.size }, p);
+    }
+
+    // --- 扩展多格式影像 / 瓦片包（ENVI / ERDAS HFA / Surfer / WorldImage / PEK / MBTiles / TPK）---
+    if (window.LEImageryFormats && typeof window.LEImageryFormats.probeForVault === 'function') {
+      const extInfo = await window.LEImageryFormats.probeForVault(file, opts.sidecars);
+      if (extInfo) return extInfo;
     }
 
     // --- 裸二进制（BIL/RAW）：没有自描述信息 ---
@@ -309,18 +321,28 @@
         toLonLat = (x, y) => [x, y];
       }
     }
-    // 没有 .prj 时，GeoTIFF 自带的地理键也能判断（GeoKeyDirectory）
+    // 没有 .prj 时，GeoTIFF 自带的地理键也能判断（含自定义 32767 投影键）
     if (!toLonLat) {
       const keys = image.getGeoKeys ? image.getGeoKeys() : null;
-      const epsg = keys && keys.ProjectedCSTypeGeoKey;
-      const geog = keys && keys.GeographicTypeGeoKey;
-      const code = (epsg && epsg !== 32767) ? epsg : (geog && geog !== 32767) ? geog : null;
-      if (code && window.LEProj) {
-        const crs = window.LEProj.parse('EPSG:' + code);
-        if (crs && crs.ok) {
-          toLonLat = crs.geographic
+      if (keys && window.LEImageryFormats && typeof window.LEImageryFormats.crsFromGeoKeys === 'function') {
+        const entry = window.LEImageryFormats.crsFromGeoKeys(keys, null);
+        if (entry && entry.crs && entry.crs.ok) {
+          toLonLat = entry.crs.geographic
             ? (x, y) => [x, y]
-            : (x, y) => window.LEProj.toWgs84(crs, x, y);
+            : (x, y) => window.LEProj.toWgs84(entry.crs, x, y);
+        }
+      }
+      if (!toLonLat && keys) {
+        const epsg = keys.ProjectedCSTypeGeoKey;
+        const geog = keys.GeographicTypeGeoKey;
+        const code = (epsg && epsg !== 32767) ? epsg : (geog && geog !== 32767) ? geog : null;
+        if (code && window.LEProj) {
+          const crs = window.LEProj.parse('EPSG:' + code);
+          if (crs && crs.ok) {
+            toLonLat = crs.geographic
+              ? (x, y) => [x, y]
+              : (x, y) => window.LEProj.toWgs84(crs, x, y);
+          }
         }
       }
     }
@@ -441,9 +463,29 @@
       const readW = Math.max(1, Math.round(width * scale));
       const readH = Math.max(1, Math.round(height * scale));
 
+      const fd = image.fileDirectory || {};
+      const readTag = async (k, id) => {
+        try {
+          if (typeof fd.hasTag === 'function') {
+            if (fd.hasTag(k)) return typeof fd.loadValue === 'function' ? await fd.loadValue(k) : fd.getValue(k);
+            if (id != null && fd.hasTag(id)) return typeof fd.loadValue === 'function' ? await fd.loadValue(id) : fd.getValue(id);
+            return null;
+          }
+          return fd[k] != null ? fd[k] : null;
+        } catch (_) { return null; }
+      };
+      const extraSamples = await readTag('ExtraSamples', 338);
+      const hasExtraAlpha = Array.isArray(extraSamples) || ArrayBuffer.isView(extraSamples)
+        ? Array.from(extraSamples).some((v) => v === 1 || v === 2)
+        : (extraSamples === 1 || extraSamples === 2);
+      const photo = await readTag('PhotometricInterpretation', 262);
+      const bpsRaw = await readTag('BitsPerSample', 258);
+      const bps = bpsRaw ? (Array.isArray(bpsRaw) || ArrayBuffer.isView(bpsRaw) ? bpsRaw[0] : bpsRaw) : 8;
+      const isRgba = spp === 4 && (hasExtraAlpha || (photo === 2 && bps === 8));
+
       const want = opts.bands && opts.bands.length
         ? opts.bands.slice(0, spp)
-        : (spp >= 4 ? [2, 1, 0] : (spp === 3 ? [0, 1, 2] : [0]));
+        : (isRgba ? [0, 1, 2] : (spp >= 4 ? [2, 1, 0] : (spp === 3 ? [0, 1, 2] : [0])));
 
       const rasters = await image.readRasters({
         interleave: false,
@@ -484,6 +526,11 @@
 
     if (info.kind === 'generic-binary') {
       return decodeGenericBinary(file, info, opts);
+    }
+
+    if (window.LEImageryFormats && typeof window.LEImageryFormats.decodeForVault === 'function') {
+      const dec = await window.LEImageryFormats.decodeForVault(file, opts.sidecars, opts);
+      if (dec) return dec;
     }
 
     throw new Error('暂不支持的栅格格式：' + info.kind);
@@ -567,14 +614,18 @@
     };
   }
 
-  /* --- HGT（SRTM）--- */
+  /* --- HGT（SRTM，大端 Int16）--- */
   async function decodeHgt(file, info, opts) {
+    if (window.LEImageryFormats && typeof window.LEImageryFormats.decodeForVault === 'function') {
+      const dec = await window.LEImageryFormats.decodeForVault(file, opts && opts.sidecars, opts);
+      if (dec) return dec;
+    }
     const buf = new Uint8Array(await file.arrayBuffer());
     const side = Math.floor(Math.sqrt(buf.length / 2));
     const data = new Int16Array(side * side);
     const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     for (let i = 0; i < side * side; i++) {
-      let h = dv.getInt16(i * 2, true);
+      let h = dv.getInt16(i * 2, false);
       if (h === -32768) h = 0; // nodata
       data[i] = h;
     }
@@ -658,29 +709,37 @@
     };
   }
 
-  /* --- 裸二进制 --- */
+  /* --- 裸二进制（按需分片读取，避免大文件 arrayBuffer 爆内存）--- */
   async function decodeGenericBinary(file, info, opts) {
     const m = opts.manual || {};
     const w = Number(m.width), h = Number(m.height);
     if (!w || !h) throw new Error('裸二进制必须指定 width / height');
     const bands = Number(m.bands) || 1;
     const bytesPerSample = Number(m.bytesPerSample) || 2;
-    const buf = new Uint8Array(await file.arrayBuffer());
-    const out = [];
-    for (let c = 0; c < bands; c++) {
-      const arr = new Float32Array(w * h);
-      for (let i = 0; i < w * h; i++) {
-        const idx = (i * bands + c) * bytesPerSample;
-        let v = 0;
-        if (bytesPerSample === 1) v = buf[idx];
-        else if (bytesPerSample === 2) {
-          v = new DataView(buf.buffer, buf.byteOffset).getInt16(idx, true);
-        } else if (bytesPerSample === 4) {
-          v = new DataView(buf.buffer, buf.byteOffset).getFloat32(idx, true);
+    const maxSide = opts.maxSide || 2048;
+    const scale = Math.min(1, maxSide / Math.max(w, h));
+    const outW = Math.max(1, Math.round(w * scale));
+    const outH = Math.max(1, Math.round(h * scale));
+    const out = Array.from({ length: bands }, () => new Float32Array(outW * outH));
+    const rowBytes = w * bands * bytesPerSample;
+    for (let j = 0; j < outH; j++) {
+      const sy = Math.min(h - 1, Math.floor(((j + 0.5) * h) / outH));
+      const rowOff = sy * rowBytes;
+      const rowU8 = new Uint8Array(await file.slice(rowOff, rowOff + rowBytes).arrayBuffer());
+      const dv = new DataView(rowU8.buffer, rowU8.byteOffset, rowU8.byteLength);
+      for (let i = 0; i < outW; i++) {
+        const sx = Math.min(w - 1, Math.floor(((i + 0.5) * w) / outW));
+        for (let c = 0; c < bands; c++) {
+          const idx = (sx * bands + c) * bytesPerSample;
+          let v = 0;
+          if (idx + bytesPerSample <= rowU8.byteLength) {
+            if (bytesPerSample === 1) v = rowU8[idx];
+            else if (bytesPerSample === 2) v = dv.getInt16(idx, true);
+            else if (bytesPerSample === 4) v = dv.getFloat32(idx, true);
+          }
+          out[c][j * outW + i] = v;
         }
-        arr[i] = v;
       }
-      out.push(arr);
     }
     const geo = m.west != null && m.north != null ? {
       mode: 'affine',
@@ -692,8 +751,10 @@
       source: '手动指定范围',
     } : null;
     return {
-      kind: 'generic-binary', bands: out, width: w, height: h,
-      sourceWidth: w, sourceHeight: h, samplesPerPixel: bands,
+      kind: 'generic-binary', bands: out, width: outW, height: outH,
+      sourceWidth: w, sourceHeight: h,
+      pxScaleX: outW / w, pxScaleY: outH / h,
+      samplesPerPixel: bands,
       usedSamples: out.map((_, i) => i), geo, probe: info,
     };
   }

@@ -274,9 +274,11 @@
     dlg.className = 'modal-backdrop hidden';
     dlg.innerHTML =
       '<div class="modal-panel" role="dialog" aria-modal="true" aria-label="加载 MBTiles">' +
-      '<h3>加载 MBTiles</h3>' +
-      '<p class="hint">先运行：<code>MaoMaoEarth.exe mbtiles 路径\\文件.mbtiles</code><br>' +
-      '会把本地瓦片服务地址复制到浏览器（自动加载）。也可手动填写服务地址：</p>' +
+      '<h3>加载 MBTiles / 离线瓦片包</h3>' +
+      '<p class="hint">可直接选择本地瓦片包文件免启动服务加载（支持 <code>.mbtiles</code> / <code>.pek</code> / <code>.tpk</code> / <code>.tpkx</code> / <code>.pmtiles</code> / <code>.gpkg</code> / <code>.sqlitedb</code>）：</p>' +
+      '<div class="modal-actions"><button id="mbtiles-pick-file" type="button" class="primary">选择本地瓦片包文件…</button>' +
+      '<input id="mbtiles-local-input" type="file" accept=".mbtiles,.pek,.tpk,.tpkx,.pmtiles,.gpkg,.sqlitedb,.db,.ovmap,.zip" style="display:none" /></div>' +
+      '<p class="hint">超大文件也可运行：<code>MaoMaoEarth.exe mbtiles 路径\\文件.mbtiles</code> 启动本地瓦片服务，或手动填写地址：</p>' +
       '<label class="field">服务地址 <input id="mbtiles-base" type="text" placeholder="http://127.0.0.1:8140"></label>' +
       '<label class="field">Token <input id="mbtiles-token" type="text" placeholder="（可选）"></label>' +
       '<div class="modal-actions"><button id="mbtiles-load" class="primary">加载</button>' +
@@ -284,6 +286,27 @@
       '<p id="mbtiles-msg" class="hint"></p></div>';
     document.body.appendChild(dlg);
     dlg.querySelector('#mbtiles-close').addEventListener('click', function () { dlg.classList.add('hidden'); });
+    const pickBtn = dlg.querySelector('#mbtiles-pick-file');
+    const localInput = dlg.querySelector('#mbtiles-local-input');
+    if (pickBtn && localInput) {
+      pickBtn.addEventListener('click', function () { localInput.click(); });
+      localInput.addEventListener('change', async function () {
+        const files = Array.from(localInput.files || []);
+        localInput.value = '';
+        if (!files.length) return;
+        const msg = dlg.querySelector('#mbtiles-msg');
+        msg.textContent = '正在加载本地瓦片包…';
+        try {
+          if (window.LEImports && typeof window.LEImports.importFiles === 'function') {
+            await window.LEImports.importFiles(files);
+          }
+          msg.textContent = '已加载';
+          setTimeout(function () { dlg.classList.add('hidden'); }, 400);
+        } catch (e) {
+          msg.textContent = '失败：' + (e && e.message ? e.message : e);
+        }
+      });
+    }
     dlg.querySelector('#mbtiles-load').addEventListener('click', async function () {
       const base = dlg.querySelector('#mbtiles-base').value.trim();
       const token = dlg.querySelector('#mbtiles-token').value.trim();

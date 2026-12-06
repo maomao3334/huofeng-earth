@@ -29,6 +29,26 @@
     flatgeobuf: 'FlatGeobuf',
     'ascii-grid': 'ASCII Grid',
     raster: 'GeoTIFF',
+    pek: 'PEK 影像包',
+    mbtiles: 'MBTiles 瓦片包',
+    'gpkg-tiles': 'GeoPackage 影像',
+    tpk: 'ArcGIS TPK (V1)',
+    tpkx: 'ArcGIS TPKX (V2)',
+    pmtiles: 'PMTiles 瓦片包',
+    sqlitedb: 'SQLite 瓦片库',
+    'zip-tiles': 'ZIP 瓦片包',
+    tiles: '离线瓦片图层',
+    envi: 'ENVI 多波段栅格',
+    'erdas-img': 'ERDAS IMAGINE (.img)',
+    'esri-bil': 'Esri BIL/BIP/BSQ',
+    'esri-flt': 'Esri GridFloat (.flt)',
+    hgt: 'SRTM HGT 高程',
+    'surfer-grid': 'Surfer Grid (.grd)',
+    vrt: 'GDAL VRT 虚拟栅格',
+    'world-image': '地理配准图像',
+    'kmz-overlay': 'KMZ 地面影像',
+    'kml-overlay': 'KML 地面影像',
+    jp2: 'JPEG2000 (.jp2)',
     model3d: '三维模型',
     unknown: '未知',
   };
@@ -122,7 +142,25 @@
       return '这个 GeoTIFF 没有地理定位信息。请先用 QGIS 打开并「另存为」EPSG:4326 的 GeoTIFF 再导入。';
     }
     if (/不是经纬度坐标/.test(r)) {
-      return '这是投影坐标系的栅格。请先用 QGIS 或 gdalwarp 重投影成 EPSG:4326 再导入。';
+      return '这是投影坐标系的栅格。请一并拖入同名 .prj 或 .aux.xml，或用 QGIS 重投影成 EPSG:4326 后再导入。';
+    }
+    if (/\.pek 文件不是受支持的/.test(r)) {
+      return '请核实该 .pek 是否为视频软件音频缓存文件；若为专有加密离线包，请先在源软件导出为 GeoTIFF / MBTiles / TPK。';
+    }
+    if (/缺少地理配准信息/.test(r)) {
+      return '普通图片需要坐标定位文件：请把同名 .jgw/.pgw/.wld/.tab/.map/.aux.xml（及 .prj）与图片一起选中导入。';
+    }
+    if (/JPEG2000/.test(r)) {
+      return '浏览器离线内核暂不直接解码 JP2 小波码流，可用 QGIS「导出 → 另存为 GeoTIFF」后拖入。';
+    }
+    if (/缺少同名的栅格数据文件/.test(r)) {
+      return 'ENVI / Esri 影像由头文件（.hdr/.HDR）与同名数据文件（如无扩展名的 PEK 或 .img/.dat/.bsq）成对组成。请一并选中两个文件，或直接拖入整个文件夹 / 点击顶栏「文件夹」按钮导入。';
+    }
+    if (/NetworkLink/.test(r)) {
+      return '该 KML 只是指向另一个数据文件的快捷链接，不包含实际图形。请直接选择并导入链接指向的目标 KMZ/KML 文件。';
+    }
+    if (/VRT 缺少引用的源影像/.test(r)) {
+      return '请把 .vrt 文件及其引用的源影像文件一起选中，或点击顶栏「文件夹」整目录导入。';
     }
     if (/文件太短|越界|不是有效/.test(r)) {
       return '文件结构不完整或已损坏。';

@@ -49,7 +49,7 @@
     </div>
 
     <div class="top-actions">
-      <button id="btn-open" class="btn primary" title="打开数据：Shapefile / GPKG / GeoJSON / CSV / GML / GPX / DXF / WKT / KML / KMZ / FlatGeobuf / GeoTIFF / ASCII Grid（自动识别坐标系并重投影）">打开数据</button>
+      <button id="btn-open" class="btn primary" title="打开数据：GeoTIFF/BigTIFF / PEK / MBTiles / TPK / TPKX / PMTiles / GPKG / ENVI / ERDAS IMG / HGT / Surfer GRD / VRT / 配准图片 / Shapefile / GeoJSON / CSV / GML / GPX / DXF / WKT / KML / KMZ / FlatGeobuf / ASCII Grid（自动识别坐标系并重投影）">打开数据</button>
       <button id="btn-open-folder" class="btn" title="打开文件夹并导入其中的全部数据（Shapefile 会自动配对 .dbf/.shx/.prj）">文件夹</button>
       <button id="btn-import-report" class="btn" title="导入自检：查看导入结果、坐标系处理、失败原因与补救办法">导入自检</button>
       <span class="top-sep" aria-hidden="true"></span>
@@ -930,7 +930,7 @@
   </div>
 
   <div id="drop-overlay" class="drop-overlay hidden">
-    <div class="drop-card">释放以加载 KML / KMZ / GeoJSON / GeoTIFF</div>
+    <div class="drop-card">释放以加载影像 / 瓦片包（GeoTIFF / PEK / MBTiles / TPK / PMTiles / IMG / HGT…）或矢量数据</div>
   </div>
 
   <div id="help-dialog" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="help-title">
@@ -955,8 +955,7 @@
     </div>
   </div>
 
-  <input id="file-input" type="file" multiple class="hidden-input"
-         accept=".kml,.kmz,.geojson,.json,.tif,.tiff,.gtiff,.rpb,.shp,.dbf,.shx,.prj,.gpkg,.csv,.tsv,.gml,.gpx,.dxf,.wkt,.asc,.fgb" />
+  <input id="file-input" type="file" multiple class="hidden-input" />
   <input id="folder-input" type="file" webkitdirectory directory multiple class="hidden-input" />
   <input id="windninja-dir-input" type="file" webkitdirectory directory multiple class="hidden-input" />
   <input id="project-file-input" type="file" accept=".leproj,.json" class="hidden-input" />
@@ -992,10 +991,11 @@
   <script src="js/analysis.js"></script>
   <script src="js/qgis-toolbox.js"></script>
   <script src="js/kml-native.js"></script>
-  <!-- 多格式导入：投影引擎 → 格式解析器 → 统一管线 → 属性表 -->
+  <!-- 多格式导入：投影引擎 → 格式解析器 → 影像多版本引擎 → 统一管线 → 属性表 -->
   <script src="js/projections.js"></script>
   <script src="js/vector-formats.js"></script>
   <script src="js/flatgeobuf.js"></script>
+  <script src="js/imagery-formats.js"></script>
   <script src="js/import-pipeline.js"></script>
   <script src="js/import-report.js"></script>
   <script src="js/attribute-table.js"></script>

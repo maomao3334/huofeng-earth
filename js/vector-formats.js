@@ -105,10 +105,15 @@
     const lower = String(name || '').toLowerCase();
     const ext = (/\.([^.]+)$/.exec(lower) || [])[1] || '';
 
-    // 魔数优先：SQLite 容器
+    // 魔数优先：SQLite 容器（排除已知瓦片包扩展名，避免被误判为纯矢量 GPKG）
     if (bytes && bytes.length >= 16) {
       const head = String.fromCharCode.apply(null, Array.from(bytes.slice(0, 16)));
-      if (head.slice(0, 15) === 'SQLite format 3') return 'gpkg';
+      if (head.slice(0, 15) === 'SQLite format 3') {
+        if (ext === 'mbtiles' || ext === 'sqlitedb' || ext === 'pek' || ext === 'db' || ext === 'rmap' || ext === 'ovmap') {
+          return ext;
+        }
+        return 'gpkg';
+      }
       if (head.slice(0, 4) === 'PK') return 'zip';
       if (head.slice(0, 2) === 'PK') return 'zip';
       // FlatGeobuf 魔数

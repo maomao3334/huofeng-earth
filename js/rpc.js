@@ -64,39 +64,64 @@
    * @param {string} text
    * @returns {object|null}
    */
-  function parse(text) {
-    if (!text || typeof text !== 'string') return null;
-    const src = text;
-    const out = {};
-
-    // 逐条匹配 "name = value;"，value 可能是标量、字符串或括号里的系数表
-    const re = /([A-Za-z_]\w*)\s*=\s*([^;]*);/g;
-    let m;
-    while ((m = re.exec(src)) !== null) {
-      const key = m[1];
-      let val = m[2].trim();
-      if (!val) continue;
-
-      if (val.charAt(0) === '(') {
-        // 系数表：取括号内所有数字
-        const inner = val.replace(/^\(/, '').replace(/\)$/, '');
-        const nums = [];
-        const numRe = /[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g;
-        let nm;
-        while ((nm = numRe.exec(inner)) !== null) {
-          const v = parseFloat(nm[0]);
-          if (isFinite(v)) nums.push(v);
-        }
-        if (nums.length) out[key] = nums;
-      } else if (/^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(val)) {
-        const v = parseFloat(val);
-        if (isFinite(v)) out[key] = v;
-      } else {
-        out[key] = val.replace(/^"|"$/g, '').trim();
+  function normalizeRpcFields(out, source) {
+    // 归一化命名：rpb 用小驼峰，GDAL / NITF / _rpc.txt 用全大写下划线
+    const scalarMap = {
+      LINE_OFF: 'lineOffset',
+      SAMP_OFF: 'sampOffset',
+      LAT_OFF: 'latOffset',
+      LONG_OFF: 'longOffset',
+      HEIGHT_OFF: 'heightOffset',
+      LINE_SCALE: 'lineScale',
+      SAMP_SCALE: 'sampScale',
+      LAT_SCALE: 'latScale',
+      LONG_SCALE: 'longScale',
+      HEIGHT_SCALE: 'heightScale',
+    };
+    for (const upper in scalarMap) {
+      const camel = scalarMap[upper];
+      if (out[camel] === undefined && out[upper] !== undefined) {
+        out[camel] = out[upper];
       }
     }
 
-    // 归一化命名：rpb 用小驼峰，GDAL 用全大写下划线
+    const vecMap = {
+      LINE_NUM_COEFF: 'lineNumCoef',
+      LINE_DEN_COEFF: 'lineDenCoef',
+      SAMP_NUM_COEFF: 'sampNumCoef',
+      SAMP_DEN_COEFF: 'sampDenCoef',
+      LINE_NUM_COEF: 'lineNumCoef',
+      LINE_DEN_COEF: 'lineDenCoef',
+      SAMP_NUM_COEF: 'sampNumCoef',
+      SAMP_DEN_COEF: 'sampDenCoef',
+    };
+    for (const upper in vecMap) {
+      const camel = vecMap[upper];
+      if (out[camel] === undefined && Array.isArray(out[upper])) {
+        out[camel] = out[upper];
+      }
+    }
+
+    // 兼容逐项编号的 LINE_NUM_COEFF_1 .. LINE_NUM_COEFF_20
+    const indexedGroups = [
+      ['LINE_NUM_COEFF_', 'lineNumCoef'],
+      ['LINE_DEN_COEFF_', 'lineDenCoef'],
+      ['SAMP_NUM_COEFF_', 'sampNumCoef'],
+      ['SAMP_DEN_COEFF_', 'sampDenCoef'],
+    ];
+    for (let gi = 0; gi < indexedGroups.length; gi++) {
+      const prefix = indexedGroups[gi][0];
+      const camel = indexedGroups[gi][1];
+      if (Array.isArray(out[camel]) && out[camel].length === 20) continue;
+      const arr = [];
+      for (let i = 1; i <= 20; i++) {
+        const v = out[prefix + i];
+        if (typeof v === 'number' && isFinite(v)) arr.push(v);
+        else break;
+      }
+      if (arr.length === 20) out[camel] = arr;
+    }
+
     const need = [
       'lineOffset', 'sampOffset', 'latOffset', 'longOffset', 'heightOffset',
       'lineScale', 'sampScale', 'latScale', 'longScale', 'heightScale',
@@ -114,8 +139,127 @@
     }
     if (!isFinite(out.heightScale) || out.heightScale === 0) out.heightScale = 1;
 
-    out.source = 'rpb';
+    out.source = source || 'rpb';
     return out;
+  }
+
+  function parseNumberList(str) {
+    const nums = [];
+    const numRe = /[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g;
+    let nm;
+    while ((nm = numRe.exec(String(str || ''))) !== null) {
+      const v = parseFloat(nm[0]);
+      if (isFinite(v)) nums.push(v);
+    }
+    return nums;
+  }
+
+  function parse(text) {
+    if (!text || typeof text !== 'string') return null;
+    const src = text;
+    const out = {};
+    let source = 'rpb';
+
+    // 1) GDAL PAM .aux.xml 内嵌 <MDI key="...">...</MDI>
+    if (/<MDI\s+key=/i.test(src)) {
+      const mdiRe = /<MDI\s+key=["']([^"']+)["'][^>]*>([\s\S]*?)<\/MDI>/gi;
+      let mm;
+      while ((mm = mdiRe.exec(src)) !== null) {
+        const key = mm[1].trim().toUpperCase();
+        const raw = mm[2].trim();
+        if (!raw) continue;
+        const nums = parseNumberList(raw);
+        if (nums.length >= 20) out[key] = nums.slice(0, 20);
+        else if (nums.length === 1) out[key] = nums[0];
+        else out[key] = raw;
+      }
+      source = 'aux.xml RPC';
+    }
+
+    // 2) 经典 .rpb 语法："name = value;"（标量或括号系数表）
+    const re = /([A-Za-z_]\w*)\s*=\s*([^;]*);/g;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const key = m[1];
+      let val = m[2].trim();
+      if (!val) continue;
+
+      if (val.charAt(0) === '(') {
+        const nums = parseNumberList(val.replace(/^\(/, '').replace(/\)$/, ''));
+        if (nums.length) out[key] = nums;
+      } else if (/^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(val)) {
+        const v = parseFloat(val);
+        if (isFinite(v)) out[key] = v;
+      } else {
+        out[key] = val.replace(/^"|"$/g, '').trim();
+      }
+    }
+
+    // 3) GDAL / NITF / _rpc.txt 行语法："KEY: VAL [units]" 或 "KEY = VAL [units]"
+    if (out.lineOffset === undefined && out.LINE_OFF === undefined) {
+      const lines = src.split(/\r?\n/);
+      let matchedGdal = false;
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (!line || line.charAt(0) === '#') continue;
+        const lm = /^([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*(.+)$/.exec(line);
+        if (!lm) continue;
+        const key = lm[1].toUpperCase();
+        const raw = lm[2].replace(/;$/, '').trim();
+        const nums = parseNumberList(raw);
+        if (nums.length >= 20) {
+          out[key] = nums.slice(0, 20);
+          matchedGdal = true;
+        } else if (nums.length >= 1) {
+          out[key] = nums[0];
+          matchedGdal = true;
+        }
+      }
+      if (matchedGdal) source = 'rpc.txt';
+    }
+
+    return normalizeRpcFields(out, source);
+  }
+
+  /**
+   * 从 GeoTIFF 内嵌 RPCCoefficientTag（Tag 50844，92 个 double）构造 RPC 对象。
+   * @param {ArrayLike<number>} arr
+   * @returns {object|null}
+   */
+  function fromGeoTiffTag(arr) {
+    if (!arr || arr.length < 92) return null;
+    const slice = (start, len) => {
+      const a = [];
+      for (let i = 0; i < len; i++) {
+        const v = Number(arr[start + i]);
+        if (!isFinite(v)) return null;
+        a.push(v);
+      }
+      return a;
+    };
+    const lineNumCoef = slice(12, 20);
+    const lineDenCoef = slice(32, 20);
+    const sampNumCoef = slice(52, 20);
+    const sampDenCoef = slice(72, 20);
+    if (!lineNumCoef || !lineDenCoef || !sampNumCoef || !sampDenCoef) return null;
+    return normalizeRpcFields({
+      errBias: Number(arr[0]),
+      errRand: Number(arr[1]),
+      lineOffset: Number(arr[2]),
+      sampOffset: Number(arr[3]),
+      latOffset: Number(arr[4]),
+      longOffset: Number(arr[5]),
+      heightOffset: Number(arr[6]),
+      lineScale: Number(arr[7]),
+      sampScale: Number(arr[8]),
+      latScale: Number(arr[9]),
+      longScale: Number(arr[10]),
+      heightScale: Number(arr[11]),
+      lineNumCoef,
+      lineDenCoef,
+      sampNumCoef,
+      sampDenCoef,
+    }, 'GeoTIFF RPC Tag');
   }
 
   /* ------------------------------------------------------------------ *
@@ -355,6 +499,7 @@
 
   window.LERpc = {
     parse: parse,
+    fromGeoTiffTag: fromGeoTiffTag,
     forward: forward,
     inverse: inverse,
     footprint: footprintByForward,

@@ -264,6 +264,12 @@
         filter: '所有文件 (*.*)|*.*',
         description: '选择要入库的数据文件（影像 / DEM / 矢量，可多选）',
       });
+      if (files && files.oversizeFiles && files.oversizeFiles.length) {
+        const desc = files.oversizeFiles.map((f) => f.name + '（' + (f.size / (1024 * 1024 * 1024)).toFixed(2) + ' GB）').join('、');
+        if (progress) progress.hidden = true;
+        toast('检测到超大影像文件 ' + desc + '，无法经数据仓库全量拷入内存；请使用顶栏「打开数据 / 文件夹」或直接将文件/文件夹拖入地球窗口以流式秒开。', 'error', 9000);
+        return;
+      }
       if (!files.length) { if (progress) progress.hidden = true; return; }
 
       // 探测每一个主文件
@@ -274,7 +280,7 @@
         g.sidecars.forEach((f, ext) => sidecars.push('.' + ext));
         let info = null;
         try {
-          info = await window.LEVaultRaster.probe(g.primary);
+          info = await window.LEVaultRaster.probe(g.primary, { sidecars: g.sidecars });
         } catch (err) {
           info = { kind: 'unknown', note: '探测失败：' + (err && err.message) };
         }

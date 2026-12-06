@@ -40,8 +40,14 @@
   ]);
   const RASTER_KINDS = new Set(['raster', 'ascii-grid']);
   // 配套文件：不单独成图层，交给主文件
-  // rpb = 国产卫星 L1A 的 RPC 定位旁挂文件（高分二号等），与 .tiff 同名配对
-  const SIDECAR_EXT = new Set(['dbf', 'shx', 'prj', 'cpg', 'qix', 'sbn', 'sbx', 'fix', 'aux', 'rpb']);
+  // rpb/rpc = 卫星 RPC 定位；tfw/jgw/pgw/wld = World File；aux = PAM 统计；tab/map = 配准文件
+  const SIDECAR_EXT = new Set([
+    'dbf', 'shx', 'prj', 'cpg', 'qix', 'sbn', 'sbx', 'fix', 'aux', 'rpb', 'rpc',
+    'tfw', 'tifw', 'tiffw', 'jgw', 'jpgw', 'jpegw', 'pgw', 'pngw', 'bpw', 'gfw',
+    'webpw', 'j2w', 'wld', 'blw', 'flw', 'pekw', 'sdw', 'bqw', 'tab', 'map',
+    'bundlx', 'idx', 'ers', 'ovr', 'rrd', 'enp', 'sta', 'sml',
+  ]);
+  const AMBIGUOUS_SIDECAR_EXT = new Set(['hdr', 'xml']);
 
   function baseNameOf(name) {
     return String(name || '').replace(/\.[^.]+$/, '');
@@ -55,54 +61,87 @@
     const list = Array.from(files || []);
     const groups = [];
     const byKey = new Map();
-    // 每个「目录+文件名」共用一份配套文件表。
-    // pts.dxf / pts.gpx / pts.gml 用的是同一个 pts.prj，
-    // 所以配套文件必须共享，不能各组一份。
     const sidecarsByKey = new Map();
+    const ambiguousItems = [];
+    const IF = window.LEImageryFormats;
 
     for (const file of list) {
-      const name = file.name || '';
-      const ext = (/\.([^.]+)$/.exec(name.toLowerCase()) || [])[1] || '';
-      const kind = window.LEFormats.detect(name, null);
-      const key = name.includes('/') || name.includes('\\')
-        ? name.replace(/[\\/][^\\/]*$/, '') + '/' + baseNameOf(name)
-        : baseNameOf(name);
+      const rawPath = (file && (file.webkitRelativePath || file.relativePath || file.name)) || '';
+      const normPath = String(rawPath).replace(/\\/g, '/');
+      const slash = normPath.lastIndexOf('/');
+      const dirPrefix = slash >= 0 ? normPath.slice(0, slash) : '';
+      const fileName = slash >= 0 ? normPath.slice(slash + 1) : normPath;
 
-      if (SIDECAR_EXT.has(ext)) {
-        // 配套文件：挂到同名的那一组
+      const canon = IF && typeof IF.canonicalSidecar === 'function'
+        ? IF.canonicalSidecar(fileName)
+        : { isSidecar: false, base: baseNameOf(fileName), ext: (/\.([^.]+)$/.exec(fileName.toLowerCase()) || [])[1] || '' };
+      const ext = canon.ext || (/\.([^.]+)$/.exec(fileName.toLowerCase()) || [])[1] || '';
+      const base = canon.base || baseNameOf(fileName);
+      const key = (dirPrefix ? (dirPrefix + '/' + base) : base).toLowerCase();
+
+      if (canon.isSidecar || SIDECAR_EXT.has(ext)) {
+        const scKey = canon.key || ext;
         let g = byKey.get(key);
         if (!g) {
-          g = { key: key, primary: null, sidecars: sidecarsByKey.get(key) || new Map(), name: baseNameOf(name) };
+          g = { key: key, primary: null, sidecars: sidecarsByKey.get(key) || new Map(), name: base, allFiles: list };
           byKey.set(key, g);
           sidecarsByKey.set(key, g.sidecars);
           groups.push(g);
         }
-        g.sidecars.set(ext, file);
+        g.sidecars.set(scKey, file);
         continue;
       }
+
+      if (AMBIGUOUS_SIDECAR_EXT.has(ext)) {
+        ambiguousItems.push({ file, key, base, ext, fileName });
+        continue;
+      }
+
+      const kind = (IF && IF.canHandleExt(ext, fileName))
+        ? (ext === 'pek' ? 'pek' : (ext === 'mbtiles' ? 'mbtiles' : (ext === 'tpk' || ext === 'tpkx' ? ext : (ext === 'pmtiles' ? 'pmtiles' : 'raster'))))
+        : (window.LEFormats ? window.LEFormats.detect(fileName, null) : 'unknown');
 
       let g = byKey.get(key);
       if (!g) {
         const sc = sidecarsByKey.get(key) || new Map();
         sidecarsByKey.set(key, sc);
-        g = { key: key, primary: null, sidecars: sc, name: baseNameOf(name) };
+        g = { key: key, primary: null, sidecars: sc, name: base, allFiles: list };
         byKey.set(key, g);
         groups.push(g);
       }
       if (!g.primary) {
         g.primary = file;
         g.kind = kind;
-        g.name = baseNameOf(name);
+        g.name = base;
       } else {
-        // 同名不同扩展名：各自成组（如 x.geojson 与 x.csv），
-        // 但共用同一份配套文件（.prj / .dbf）。
         const key2 = key + '#' + ext;
         const g2 = {
           key: key2, primary: file, sidecars: g.sidecars,
-          kind: kind, name: baseNameOf(name),
+          kind: kind, name: base, allFiles: list,
         };
         byKey.set(key2, g2);
         groups.push(g2);
+      }
+    }
+
+    // 处理歧义扩展名（.hdr / .xml）：同组已有主文件则挂作旁挂，否则自己成为主文件
+    for (const item of ambiguousItems) {
+      let g = byKey.get(item.key);
+      if (g && g.primary) {
+        g.sidecars.set(item.ext, item.file);
+      } else {
+        const sc = sidecarsByKey.get(item.key) || new Map();
+        sidecarsByKey.set(item.key, sc);
+        if (!g) {
+          g = { key: item.key, primary: item.file, sidecars: sc, name: item.base, allFiles: list };
+          g.kind = window.LEFormats ? window.LEFormats.detect(item.fileName, null) : 'unknown';
+          byKey.set(item.key, g);
+          groups.push(g);
+        } else {
+          g.primary = item.file;
+          g.kind = window.LEFormats ? window.LEFormats.detect(item.fileName, null) : 'unknown';
+          g.name = item.base;
+        }
       }
     }
 
@@ -110,7 +149,6 @@
     for (const g of groups) {
       g.complete = !!g.primary;
       if (!g.primary && (g.sidecars.has('dbf') || g.sidecars.has('shx'))) {
-        // .shp 缺失但有 .shx/.dbf —— 无几何，不可导入
         g.incompleteReason = '缺少 .shp 几何文件';
       }
     }
@@ -376,10 +414,39 @@
     const file = group.primary;
     const name = group.name || file.name;
 
-    // --- KML / KMZ：走原生渲染器（性能最好，支持样式） ---
+    // --- KML / KMZ：走原生渲染器，同时提取 GroundOverlay 地面叠加影像 ---
     const ext = (/\.([^.]+)$/.exec(file.name.toLowerCase()) || [])[1] || '';
     if (ext === 'kml' || ext === 'kmz') {
-      return buildKmlLayer(le, file, name);
+      const IF = window.LEImageryFormats;
+      let ovRes = null;
+      if (IF && typeof IF.extractKmlGroundOverlays === 'function') {
+        try { ovRes = await IF.extractKmlGroundOverlays(le, file, name, group.sidecars); } catch (_) { ovRes = null; }
+      }
+      if (ovRes && window.LEKml && typeof window.LEKml.load === 'function') {
+        // 已有 GroundOverlay 影像：若还有矢量要素则叠加矢量，若为纯影像 KMZ 直接返回影像层避免重复回退
+        try {
+          const native = await window.LEKml.load(file, le);
+          if (native && native.layer) {
+            return {
+              ok: true, name: name, count: native.count, kind: 'vector',
+              warnings: (native.warnings || []).concat(['已同步叠加 ' + ovRes.count + ' 幅 GroundOverlay 影像']),
+              native: true, entry: native.layer,
+            };
+          }
+        } catch (_) {
+          return ovRes;
+        }
+      }
+      try {
+        const kmlRes = await buildKmlLayer(le, file, name, group);
+        if (ovRes && kmlRes) {
+          kmlRes.warnings = (kmlRes.warnings || []).concat(['已同步叠加 ' + ovRes.count + ' 幅 GroundOverlay 影像']);
+        }
+        return kmlRes;
+      } catch (kmlErr) {
+        if (ovRes) return ovRes;
+        throw kmlErr;
+      }
     }
 
     // --- 三维模型（glTF / GLB / OBJ / STL / 3D Tiles）---
@@ -391,7 +458,26 @@
       return buildModelLayer(le, file, name);
     }
 
-    // --- 栅格 ---
+    // --- GeoPackage（.gpkg）：同时支持栅格瓦片/网格覆盖与矢量要素 ---
+    if (ext === 'gpkg' && window.LEImageryFormats && typeof window.LEImageryFormats.inspectSqlite === 'function') {
+      const info = await window.LEImageryFormats.inspectSqlite(file);
+      if (info && info.hasGpkgTiles && !info.hasGpkgFeatures) {
+        return window.LEImageryFormats.importSqliteImagery(le, file, name, 'gpkg-tiles');
+      }
+      if (info && info.hasGpkgTiles && info.hasGpkgFeatures) {
+        // 既有栅格瓦片又有矢量要素：先挂载栅格层，再继续向下加载矢量层
+        try { await window.LEImageryFormats.importSqliteImagery(le, file, name + '（影像）', 'gpkg-tiles'); } catch (_) { /* ignore */ }
+      }
+    }
+
+    // --- 多版本/多格式影像、离线瓦片包（PEK / MBTiles / TPK / TPKX / PMTiles / ENVI / ERDAS / HGT / GRD / VRT / WorldFile / 多版本 GeoTIFF）---
+    if (window.LEImageryFormats && await window.LEImageryFormats.canHandleGroup(group)) {
+      const r = await window.LEImageryFormats.importGroup(le, group, { allFiles: group.allFiles });
+      if (r && r.format) group.kind = r.format;
+      return r;
+    }
+
+    // --- 栅格回退（当 LEImageryFormats 未加载时）---
     if (ext === 'tif' || ext === 'tiff' || ext === 'gtiff') {
       const rpc = await readRpcSidecar(group);
       const r = await window.LELayers.addGeoTiff(le, {
@@ -399,8 +485,6 @@
         name: name,
         rpc: rpc,
       });
-      // 栅格也做一次坐标范围自检，方便在自检面板里看出位置对不对。
-      // RPC 影像的覆盖范围由 addRpcRaster 解算出来，直接拿来用。
       const range = rasterRange(r);
       return {
         ok: true, name: name, count: 1, kind: 'raster', warnings: [],
@@ -410,7 +494,17 @@
           : null,
       };
     }
-    if (ext === 'asc' || ext === 'hdr') {
+    if (ext === 'hdr') {
+      const headText = await readTextFile(file.slice ? file.slice(0, 2048) : file);
+      if (/^\s*ENVI\b/i.test(headText || '') ||
+          ((file.size || 0) < 16384 && /\b(?:NBITS|ULXMAP|ULYMAP|BANDROWBYTES|BYTEORDER|LAYOUT)\b/i.test(headText || ''))) {
+        throw new Error(
+          '只选中了栅格头文件 ' + file.name + '，缺少同名的栅格数据文件（例如无扩展名的同名文件或 .img/.dat/.bsq/.bil）。请将头文件与数据文件一并选中，或直接拖入整个文件夹'
+        );
+      }
+      return buildAsciiGridLayer(le, file, name, group);
+    }
+    if (ext === 'asc') {
       return buildAsciiGridLayer(le, file, name, group);
     }
 
@@ -515,20 +609,68 @@
     };
   }
 
+  /** 检测纯 NetworkLink 壳 KML（无几何地物、仅指向外部 href）。 */
+  async function inspectNetworkLinkKml(file, group) {
+    const ext = (/\.([^.]+)$/.exec(String(file && file.name || '').toLowerCase()) || [])[1] || '';
+    if (ext !== 'kml') return null;
+    try {
+      const text = await readTextFile(file.slice ? file.slice(0, 65536) : file);
+      if (!text || !/<NetworkLink\b/i.test(text)) return null;
+      const hrefM = /<NetworkLink\b[\s\S]*?<href[^>]*>([\s\S]*?)<\/href>/i.exec(text);
+      const href = hrefM ? hrefM[1].trim() : '';
+      if (!href) return { href: '', matchedFile: null };
+      const targetBase = href.replace(/\\/g, '/').split('/').pop().toLowerCase();
+      const stripCopy = (s) => s.replace(/\s*\(\d+\)(?=\.[^.]+$|$)/, '');
+      const targetNorm = stripCopy(targetBase);
+      let matchedFile = null;
+      const all = (group && group.allFiles) || [];
+      for (const f of all) {
+        if (!f || f === file || !f.name) continue;
+        const fn = f.name.toLowerCase();
+        if (fn === targetBase || stripCopy(fn) === targetNorm) {
+          matchedFile = f;
+          break;
+        }
+      }
+      return { href, matchedFile };
+    } catch (_) {
+      return null;
+    }
+  }
+
   /** KML/KMZ：优先原生渲染器。 */
-  async function buildKmlLayer(le, file, name) {
+  async function buildKmlLayer(le, file, name, group) {
     if (window.LEKml && typeof window.LEKml.load === 'function') {
       try {
         const native = await window.LEKml.load(file, le);
         if (native && native.layer) {
+          if (!native.count) {
+            const nl = await inspectNetworkLinkKml(file, group);
+            if (nl) {
+              if (nl.matchedFile) {
+                return {
+                  ok: true, name: name, count: 0, kind: 'vector',
+                  warnings: ['该 KML 仅包含外部链接（NetworkLink -> ' + nl.href + '），已由同批导入的 ' + nl.matchedFile.name + ' 承载'],
+                  native: true, entry: native.layer,
+                };
+              }
+              try { if (native.layer.remove) native.layer.remove(); } catch (_) { /* ignore */ }
+              throw new Error('该 KML 仅包含外部链接（NetworkLink -> ' + nl.href + '），本身不含几何或影像数据；请直接导入目标文件');
+            }
+          }
           return {
             ok: true, name: name, count: native.count, kind: 'vector',
             warnings: native.warnings || [], native: true, entry: native.layer,
           };
         }
       } catch (err) {
+        if (err && /NetworkLink/.test(err.message || '')) throw err;
         console.warn('[LEImportPipeline] 原生 KML 渲染失败，回退 Cesium：', err);
       }
+    }
+    const nlBeforeFallback = await inspectNetworkLinkKml(file, group);
+    if (nlBeforeFallback && !nlBeforeFallback.matchedFile) {
+      throw new Error('该 KML 仅包含外部链接（NetworkLink -> ' + nlBeforeFallback.href + '），本身不含几何或影像数据；请直接导入目标文件');
     }
     // 回退：Cesium KmlDataSource
     const objectUrl = URL.createObjectURL(file);
@@ -541,6 +683,23 @@
       });
     } finally {
       URL.revokeObjectURL(objectUrl);
+    }
+    if (!ds.entities.values.length && nlBeforeFallback) {
+      if (nlBeforeFallback.matchedFile) {
+        ds.name = name;
+        await le.viewer.dataSources.add(ds);
+        const entry = le.registerLayer({
+          name: name, type: 'vector', datasource: ds,
+          remove: () => le.viewer.dataSources.remove(ds, true),
+          zoomTo: () => le.viewer.flyTo(ds, { duration: 1.4 }).catch(() => {}),
+        });
+        return {
+          ok: true, name: name, count: 0, kind: 'vector',
+          warnings: ['该 KML 仅包含外部链接（NetworkLink -> ' + nlBeforeFallback.href + '），已由同批导入的 ' + nlBeforeFallback.matchedFile.name + ' 承载'],
+          entry: entry,
+        };
+      }
+      throw new Error('该 KML 仅包含外部链接（NetworkLink -> ' + nlBeforeFallback.href + '），本身不含几何或影像数据；请直接导入目标文件');
     }
     ds.name = name;
     await le.viewer.dataSources.add(ds);
@@ -749,11 +908,12 @@
    */
   async function importFiles(files, le) {
     le = le || window.LE;
-    const groups = groupFiles(files);
+    const rawList = Array.from(files || []);
     const ok = [];
     const failed = [];
     const warnings = [];
     const rows = [];
+    let firstZoomTarget = null;
 
     // 失败项统一带上「补救办法」，自检面板直接显示，不用用户猜。
     const pushFail = (name, reason, group) => {
@@ -762,6 +922,38 @@
         : null;
       failed.push({ name: name, reason: reason, advice: adv });
     };
+
+    // 优先识别整文件夹瓦片集（XYZ / TMS / ArcGIS Compact Cache 目录）
+    let remainingFiles = rawList;
+    if (window.LEImageryFormats && typeof window.LEImageryFormats.detectBatchDataset === 'function') {
+      const batch = window.LEImageryFormats.detectBatchDataset(rawList);
+      if (batch) {
+        try {
+          const r = await batch.importFn(le);
+          ok.push(r.name + '（' + r.count + ' 张瓦片 · z' + r.minZoom + '–' + r.maxZoom + '）');
+          rows.push({
+            name: r.name,
+            format: (window.LEImportReport && window.LEImportReport.formatLabel(r.format || 'tiles')) || '瓦片图层',
+            count: r.count,
+            crs: r.crsInfo ? r.crsInfo.source : null,
+            crsWkt: null,
+            epsg: r.crsInfo ? r.crsInfo.epsg : null,
+            reprojected: false,
+            range: r.range || null,
+          });
+          if (!firstZoomTarget && r.entry) firstZoomTarget = r;
+        } catch (err) {
+          pushFail(batch.name, err && err.message ? err.message : String(err), null);
+        }
+        if (batch.consumeAll) {
+          remainingFiles = [];
+        } else if (batch.consumed) {
+          remainingFiles = rawList.filter((f) => !batch.consumed.has(f));
+        }
+      }
+    }
+
+    const groups = groupFiles(remainingFiles);
 
     for (const g of groups) {
       if (!g.primary) {
@@ -777,7 +969,10 @@
       }
       try {
         const r = await buildLayer(le, g);
-        let msg = g.name + '（' + r.count + (r.kind === 'raster' ? ' 个像元' : ' 个要素');
+        const unitLabel = r.kind === 'tiles'
+          ? (' 张瓦片' + (r.minZoom != null ? ' · z' + r.minZoom + '–' + r.maxZoom : ''))
+          : (r.kind === 'raster' ? ' 个像元' : ' 个要素');
+        let msg = g.name + '（' + r.count + unitLabel;
         if (r.crsInfo && r.crsInfo.applied) msg += ' · 已从「' + r.crsInfo.source + '」重投影';
         else if (r.crsInfo && r.crsInfo.source) msg += ' · ' + r.crsInfo.source;
         if (r.native) msg += ' · 原生渲染';
@@ -788,7 +983,7 @@
         }
         rows.push({
           name: g.name,
-          format: (window.LEImportReport && window.LEImportReport.formatLabel(g.kind)) || g.kind,
+          format: (window.LEImportReport && window.LEImportReport.formatLabel(r.format || g.kind)) || g.kind,
           count: r.count,
           crs: r.crsInfo ? (r.crsInfo.source || null) : null,
           crsWkt: r.crsInfo ? (r.crsInfo.wkt || null) : null,
@@ -796,11 +991,22 @@
           reprojected: r.crsInfo ? !!r.crsInfo.applied : false,
           range: r.range || null,
         });
+        if (!firstZoomTarget && (r.kind === 'raster' || r.kind === 'tiles') && r.entry && typeof r.entry.zoomTo === 'function') {
+          firstZoomTarget = r;
+        }
       } catch (err) {
-        // 用 warn 而不是 error：导入失败是**用户数据的问题**，不是程序错误，
-        // 已经在提示条和「导入自检」面板里说明了，不该刷红色报错。
         console.warn('[LEImportPipeline] ' + g.name + ' 导入失败：', err && err.message ? err.message : err);
         pushFail(g.name, err && err.message ? err.message : String(err), g);
+      }
+    }
+
+    // 影像/瓦片图层导入完成后自动定位到第一个局部范围图层（全球范围不强跳）
+    if (firstZoomTarget && firstZoomTarget.entry && typeof firstZoomTarget.entry.zoomTo === 'function') {
+      const rg = firstZoomTarget.range;
+      const spanLon = rg && isFinite(rg.east) && isFinite(rg.west) ? Math.abs(rg.east - rg.west) : 0;
+      const spanLat = rg && isFinite(rg.north) && isFinite(rg.south) ? Math.abs(rg.north - rg.south) : 0;
+      if (spanLon > 0 && spanLon < 120 && spanLat > 0 && spanLat < 80) {
+        try { firstZoomTarget.entry.zoomTo(); } catch (_) { /* ignore */ }
       }
     }
 

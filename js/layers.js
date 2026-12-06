@@ -49,6 +49,9 @@
    * 同名的 `.rpb` 旁挂文件里（RPC）。这类文件走 addRpcRaster() 分支。
    */
   async function addGeoTiff(le, opts) {
+    if (window.LEImageryFormats && typeof window.LEImageryFormats.addGeoTiffEnhanced === 'function') {
+      return window.LEImageryFormats.addGeoTiffEnhanced(le, opts);
+    }
     const GeoTIFF = window.GeoTIFF;
     if (!GeoTIFF) throw new Error('GeoTIFF 解析器未加载');
     if (!window.GeoTIFFReady) {

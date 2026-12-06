@@ -178,8 +178,10 @@
   /**
    * 弹系统文件选择框。
    * 浏览器拿不到本机绝对路径，所以走服务端弹框；服务端返回路径后，
-   * 浏览器再用 fetch 逐个取回字节。
+   * 先用 HEAD 检查文件大小，避免对超大文件（>256MB）整块拉入内存导致崩溃并静默丢失主文件。
    */
+  const MAX_VAULT_FETCH_BYTES = 256 * 1024 * 1024;
+
   async function pickFiles(opts) {
     opts = opts || {};
     const res = await api('/api/vault/pick-files', {
@@ -188,16 +190,34 @@
     });
     if (!res.paths || !res.paths.length) return [];
     const out = [];
+    const oversizeFiles = [];
     for (const p of res.paths) {
+      const name = p.split(/[\\/]/).pop();
+      const url = '/api/vault/read?path=' + encodeURIComponent(p);
       try {
-        const r = await fetch('/api/vault/read?path=' + encodeURIComponent(p));
+        let size = 0;
+        try {
+          const headRes = await fetch(url, { method: 'HEAD' });
+          if (headRes.ok) {
+            const cl = Number(headRes.headers.get('content-length'));
+            if (isFinite(cl) && cl > 0) size = cl;
+          }
+        } catch (_) { /* HEAD 失败则回退 GET */ }
+        if (size > MAX_VAULT_FETCH_BYTES) {
+          oversizeFiles.push({ path: p, name: name, size: size });
+          say('跳过超大文件（' + (size / (1024 * 1024)).toFixed(0) + ' MB）：' + p);
+          continue;
+        }
+        const r = await fetch(url);
         if (!r.ok) continue;
         const buf = await r.arrayBuffer();
-        const name = p.split(/[\\/]/).pop();
         out.push(new File([buf], name, { type: 'application/octet-stream' }));
       } catch (err) {
         say('读取失败：' + p + '（' + (err && err.message) + '）');
       }
+    }
+    if (oversizeFiles.length) {
+      out.oversizeFiles = oversizeFiles;
     }
     return out;
   }
@@ -209,7 +229,11 @@
   // 配套文件：不单独成图层，交给同基名的主文件。
   // rpb = 国产卫星 L1A 的 RPC 定位旁挂（高分二号等），与 .tiff 同名配对；
   // prj = 投影定义；aux = PAM 统计；cpg = 编码。
-  const SIDECAR_EXT = new Set(['prj', 'rpb', 'aux', 'cpg', 'qix']);
+  const SIDECAR_EXT = new Set([
+    'prj', 'rpb', 'rpc', 'aux', 'cpg', 'qix',
+    'tfw', 'tifw', 'tiffw', 'jgw', 'jpgw', 'jpegw', 'pgw', 'pngw', 'bpw', 'gfw',
+    'webpw', 'j2w', 'wld', 'blw', 'flw', 'pekw', 'tab', 'map', 'bundlx', 'ovr', 'rrd', 'enp', 'sta', 'sml',
+  ]);
   // Shapefile 的一组：始终收集，但只有在没有别的主文件时 .dbf 才自己当主文件。
   const SHP_SIDECAR_EXT = new Set(['dbf', 'shx']);
   // 这些扩展名**既**可能是配套文件、**也**可能是独立的主文件
@@ -236,12 +260,15 @@
    */
   function groupFiles(files) {
     const buckets = new Map();
+    const displayNames = new Map();
     const order = [];
     for (const file of files || []) {
       const name = file.name || '';
-      const key = baseOf(name);
+      const rawBase = baseOf(name);
+      const key = rawBase.toLowerCase();
       if (!buckets.has(key)) {
         buckets.set(key, []);
+        displayNames.set(key, rawBase);
         order.push(key);
       }
       buckets.get(key).push({ file: file, ext: extOf(name), name: name });
@@ -250,6 +277,7 @@
     const groups = [];
     for (const key of order) {
       const items = buckets.get(key);
+      const dispName = displayNames.get(key) || key;
 
       const sidecars = new Map();
       const hardSidecars = [];   // 一定是配套
@@ -292,11 +320,11 @@
 
       if (!primaries.length) continue;   // 只有 .prj 之类的孤儿，跳过
 
-      // 第一个主文件沿用基名做组名，其余按扩展名区分
+      // 第一个主文件沿用原始基名做组名，其余按扩展名区分
       primaries.forEach((it, i) => {
         groups.push({
           key: i === 0 ? key : key + '#' + it.ext,
-          name: i === 0 ? key : key + '.' + it.ext,
+          name: i === 0 ? dispName : dispName + '.' + it.ext,
           primary: it.file,
           ext: it.ext,
           sidecars: sidecars,
@@ -359,12 +387,30 @@
     say('处理：' + g.name + '（' + ext + '）');
 
     const prjFile = g.sidecars.get('prj');
-    const rpbFile = g.sidecars.get('rpb');
+    const rpbFile = g.sidecars.get('rpb') || g.sidecars.get('rpc');
     const prjText = prjFile ? await readText(prjFile) : null;
     const rpcText = rpbFile ? await readText(rpbFile) : null;
 
+    // 离线瓦片包（PEK / MBTiles / TPK / TPKX / PMTiles / SQLite）直接挂载为影像图层
+    if (window.LEImageryFormats && window.LEImageryFormats.PACKAGE_EXT.has(ext)) {
+      const pkgRes = await window.LEImageryFormats.importGroup(state.le, g, opts);
+      const record = {
+        id: id,
+        name: name,
+        kind: 'imagery',
+        createdAt: new Date().toISOString(),
+        source: { file: g.primary.name, size: g.primary.size, format: pkgRes.format || ext },
+        geo: pkgRes.range ? { west: pkgRes.range.west, south: pkgRes.range.south, east: pkgRes.range.east, north: pkgRes.range.north, mode: 'tiles', source: (pkgRes.crsInfo && pkgRes.crsInfo.source) || '瓦片包' } : null,
+        inMemory: true,
+        ok: true,
+      };
+      await upsertVaultManifest(record);
+      return record;
+    }
+
     const src = await window.LEVaultRaster.decodeRaster(g.primary, {
       prjText, rpcText,
+      sidecars: g.sidecars,
       manual: opts.manual || null,
       maxSide: opts.maxSide || 4096,
       bands: opts.bands || null,
