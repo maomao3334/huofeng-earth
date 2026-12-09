@@ -967,6 +967,8 @@
       ['LENetCDFUI', 'init'],
       ['LEPluginShell', 'init'],
       ['LEPluginUI', 'init'],
+      ['LEAgent', 'init'],
+      ['LEAgentUI', 'init'],
     ];
     for (const [name, fn] of order) {
       const mod = window[name];

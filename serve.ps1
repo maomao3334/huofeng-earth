@@ -1704,6 +1704,386 @@ function Handle-NetApi($ctx, [string]$apiPath) {
   Write-JsonResponse $ctx @{ ok = $false; error = '未知的网络接口：' + $apiPath } 404
 }
 
+# --- 智能体本地安全网关（/api/agent/*） ---
+# 1. GET  /api/agent/status : 读取脱敏配置 + 仅对 127.0.0.1 探测本机模型服务（Ollama/llama.cpp/LM Studio）
+# 2. POST /api/agent/config : 校验并保存配置到根目录 .agent-config.local（已被 .gitignore 忽略）
+# 3. POST /api/agent/chat   : 同源代发推理请求（在线模式强制 netMode=online 双重锁；本地模式强制回环地址）
+
+function Test-LoopbackEndpoint([string]$url) {
+  if (-not $url) { return $false }
+  try {
+    $u = [System.Uri]$url
+    if ($u.Scheme -ne 'http' -and $u.Scheme -ne 'https') { return $false }
+    $h = $u.Host.ToLowerInvariant()
+    return ($h -eq '127.0.0.1' -or $h -eq 'localhost' -or $h -eq '::1' -or $h -eq '[::1]')
+  } catch {
+    return $false
+  }
+}
+
+function Test-HttpEndpoint([string]$url) {
+  if (-not $url) { return $false }
+  try {
+    $u = [System.Uri]$url
+    return ($u.Scheme -eq 'http' -or $u.Scheme -eq 'https') -and [bool]$u.Host
+  } catch {
+    return $false
+  }
+}
+
+function Mask-AgentApiKey([string]$key) {
+  if (-not $key) { return '' }
+  $trimmed = $key.Trim()
+  if ($trimmed.Length -le 8) { return '****' }
+  return $trimmed.Substring(0, 4) + '****' + $trimmed.Substring($trimmed.Length - 4)
+}
+
+function Get-AgentDefaultConfig {
+  return @{
+    localBaseUrl  = 'http://127.0.0.1:11434/v1'
+    localModels   = @{ l1 = ''; l2 = ''; l3 = '' }
+    onlineBaseUrl = ''
+    onlineModel   = ''
+    apiKey        = ''
+  }
+}
+
+function Get-AgentConfig {
+  $cfg = Get-AgentDefaultConfig
+  $path = $script:AgentConfigPath
+  if (-not $path -and $script:Root) { $path = Join-Path $script:Root '.agent-config.local' }
+  if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { return $cfg }
+  try {
+    $raw = Get-Content -LiteralPath $path -Raw -Encoding UTF8
+    if ($raw) {
+      $obj = $raw | ConvertFrom-Json
+      if ($obj.localBaseUrl) { $cfg.localBaseUrl = [string]$obj.localBaseUrl }
+      if ($obj.localModels) {
+        if ($obj.localModels.l1) { $cfg.localModels.l1 = [string]$obj.localModels.l1 }
+        if ($obj.localModels.l2) { $cfg.localModels.l2 = [string]$obj.localModels.l2 }
+        if ($obj.localModels.l3) { $cfg.localModels.l3 = [string]$obj.localModels.l3 }
+      }
+      if ($obj.onlineBaseUrl) { $cfg.onlineBaseUrl = [string]$obj.onlineBaseUrl }
+      if ($obj.onlineModel) { $cfg.onlineModel = [string]$obj.onlineModel }
+      if ($obj.apiKey) { $cfg.apiKey = [string]$obj.apiKey }
+    }
+  } catch { }
+  return $cfg
+}
+
+function Save-AgentConfig($cfg) {
+  $path = $script:AgentConfigPath
+  if (-not $path -and $script:Root) { $path = Join-Path $script:Root '.agent-config.local' }
+  $lockObj = $script:SharedState['AgentLock']
+  $entered = $false
+  try {
+    if ($lockObj) { [System.Threading.Monitor]::Enter($lockObj); $entered = $true }
+    $json = $cfg | ConvertTo-Json -Depth 8
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($path, $json, $utf8NoBom)
+  } finally {
+    if ($entered -and $lockObj) { [System.Threading.Monitor]::Exit($lockObj) }
+  }
+}
+
+function Classify-LocalModelTier([string]$modelName) {
+  if (-not $modelName) { return 'l2' }
+  $m = [regex]::Match($modelName.ToLowerInvariant(), '(?:^|[:\-_/])(\d+(?:\.\d+)?)b(?:$|[:\-_/])')
+  if ($m.Success) {
+    $b = [double]$m.Groups[1].Value
+    if ($b -le 2.5) { return 'l1' }
+    if ($b -le 10.0) { return 'l2' }
+    return 'l3'
+  }
+  if ($modelName -match 'mini|tiny|small|0\.5|0\.6|1\.5|1\.7|2b') { return 'l1' }
+  if ($modelName -match '14b|27b|32b|70b|72b|large') { return 'l3' }
+  return 'l2'
+}
+
+function Probe-LocalEndpointModels([string]$name, [string]$baseUrl, [string]$probePath, [int]$timeoutMs = 500) {
+  $url = $baseUrl.TrimEnd('/') + $probePath
+  if (-not (Test-LoopbackEndpoint $url)) { return $null }
+  try {
+    $req = [System.Net.HttpWebRequest]::Create($url)
+    $req.Method = 'GET'
+    $req.Timeout = $timeoutMs
+    $req.ReadWriteTimeout = $timeoutMs
+    $req.Proxy = $null
+    $resp = $req.GetResponse()
+    try {
+      $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
+      $text = $sr.ReadToEnd()
+      $sr.Close()
+      $obj = $text | ConvertFrom-Json
+      $models = @()
+      if ($obj.data) {
+        foreach ($it in $obj.data) {
+          if ($it.id) { $models += [string]$it.id }
+        }
+      } elseif ($obj.models) {
+        foreach ($it in $obj.models) {
+          if ($it.name) { $models += [string]$it.name }
+        }
+      }
+      return @{
+        name    = $name
+        baseUrl = $baseUrl
+        online  = $true
+        models  = $models
+      }
+    } finally { $resp.Close() }
+  } catch {
+    return @{
+      name    = $name
+      baseUrl = $baseUrl
+      online  = $false
+      models  = @()
+    }
+  }
+}
+
+function Probe-LocalModelRuntimes($cfg) {
+  $targets = @()
+  $seen = @{}
+  if ($cfg.localBaseUrl -and (Test-LoopbackEndpoint $cfg.localBaseUrl)) {
+    $norm = $cfg.localBaseUrl.TrimEnd('/')
+    $seen[$norm] = $true
+    $targets += @{ name = '已配置本地服务'; baseUrl = $norm; path = '/models' }
+  }
+  $defaults = @(
+    @{ name = 'Ollama'; baseUrl = 'http://127.0.0.1:11434/v1'; path = '/models' },
+    @{ name = 'llama.cpp server'; baseUrl = 'http://127.0.0.1:8080/v1'; path = '/models' },
+    @{ name = 'LM Studio'; baseUrl = 'http://127.0.0.1:1234/v1'; path = '/models' }
+  )
+  foreach ($d in $defaults) {
+    if (-not $seen[$d.baseUrl]) {
+      $seen[$d.baseUrl] = $true
+      $targets += $d
+    }
+  }
+
+  $runtimes = @()
+  $allModels = @()
+  $rec = @{ l1 = $null; l2 = $null; l3 = $null }
+  $defaultEp = ''
+
+  foreach ($t in $targets) {
+    $r = Probe-LocalEndpointModels $t.name $t.baseUrl $t.path 500
+    if ($r) {
+      $runtimes += $r
+      if ($r.online) {
+        if (-not $defaultEp) { $defaultEp = $r.baseUrl }
+        foreach ($m in $r.models) {
+          $tier = Classify-LocalModelTier $m
+          $entry = @{ model = $m; tier = $tier; baseUrl = $r.baseUrl; runtime = $r.name }
+          $allModels += $entry
+          if (-not $rec[$tier]) { $rec[$tier] = $entry }
+        }
+      }
+    }
+  }
+
+  return @{
+    runtimes          = $runtimes
+    models            = $allModels
+    defaultEndpoint   = $defaultEp
+    recommendedByTier = $rec
+  }
+}
+
+function Format-PublicAgentStatus($cfg, $detected) {
+  return @{
+    ok       = $true
+    config   = @{
+      localBaseUrl  = $cfg.localBaseUrl
+      localModels   = $cfg.localModels
+      onlineBaseUrl = $cfg.onlineBaseUrl
+      onlineModel   = $cfg.onlineModel
+      hasApiKey     = [bool]($cfg.apiKey -and $cfg.apiKey.Trim().Length -gt 0)
+      apiKeyMasked  = (Mask-AgentApiKey $cfg.apiKey)
+    }
+    detected = $detected
+  }
+}
+
+function Resolve-ChatCompletionsUrl([string]$baseUrl) {
+  $u = $baseUrl.Trim().TrimEnd('/')
+  if ($u -match '/chat/completions$') { return $u }
+  return $u + '/chat/completions'
+}
+
+function Invoke-AgentJsonPost([string]$url, [string]$apiKey, [string]$jsonBody, [int]$timeoutMs = 90000, [bool]$bypassProxy = $false) {
+  try {
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+  } catch { }
+
+  $req = [System.Net.HttpWebRequest]::Create($url)
+  $req.Method = 'POST'
+  $req.ContentType = 'application/json; charset=utf-8'
+  $req.Accept = 'application/json'
+  $req.Timeout = $timeoutMs
+  $req.ReadWriteTimeout = $timeoutMs
+  if ($bypassProxy) { $req.Proxy = $null }
+  if ($apiKey) { $req.Headers['Authorization'] = 'Bearer ' + $apiKey }
+
+  $bytes = [Text.Encoding]::UTF8.GetBytes($jsonBody)
+  $req.ContentLength = $bytes.Length
+  $reqStream = $req.GetRequestStream()
+  try { $reqStream.Write($bytes, 0, $bytes.Length) } finally { $reqStream.Close() }
+
+  try {
+    $resp = $req.GetResponse()
+    try {
+      $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
+      $text = $sr.ReadToEnd()
+      $sr.Close()
+      return @{ ok = $true; status = [int]$resp.StatusCode; body = $text }
+    } finally { $resp.Close() }
+  } catch [System.Net.WebException] {
+    $we = $_.Exception
+    $errCode = 502
+    $errBody = $we.Message
+    if ($we.Response) {
+      try {
+        $errCode = [int]$we.Response.StatusCode
+        $esr = New-Object System.IO.StreamReader($we.Response.GetResponseStream(), [Text.Encoding]::UTF8)
+        $errBody = $esr.ReadToEnd()
+        $esr.Close()
+      } catch { }
+    }
+    return @{ ok = $false; status = $errCode; error = $errBody }
+  }
+}
+
+function Handle-AgentApi($ctx, [string]$apiPath) {
+  $method = $ctx.Request.HttpMethod
+  if ($method -eq 'OPTIONS') {
+    Write-JsonResponse $ctx @{ ok = $true } 204
+    return
+  }
+
+  if ($apiPath -eq '/api/agent/status' -and $method -eq 'GET') {
+    $cfg = Get-AgentConfig
+    $detected = Probe-LocalModelRuntimes $cfg
+    Write-JsonResponse $ctx (Format-PublicAgentStatus $cfg $detected)
+    return
+  }
+
+  if ($apiPath -eq '/api/agent/config' -and $method -eq 'POST') {
+    $body = Read-JsonBody $ctx
+    $cfg = Get-AgentConfig
+
+    if ($null -ne $body.localBaseUrl) {
+      $lurl = ([string]$body.localBaseUrl).Trim()
+      if ($lurl -and -not (Test-LoopbackEndpoint $lurl)) {
+        Write-JsonResponse $ctx @{ ok = $false; error = '本地模型服务地址仅允许 127.0.0.1 或 localhost，已拦截非回环地址。' } 400
+        return
+      }
+      if ($lurl) { $cfg.localBaseUrl = $lurl }
+    }
+    if ($body.localModels) {
+      if ($null -ne $body.localModels.l1) { $cfg.localModels.l1 = ([string]$body.localModels.l1).Trim() }
+      if ($null -ne $body.localModels.l2) { $cfg.localModels.l2 = ([string]$body.localModels.l2).Trim() }
+      if ($null -ne $body.localModels.l3) { $cfg.localModels.l3 = ([string]$body.localModels.l3).Trim() }
+    }
+    if ($null -ne $body.onlineBaseUrl) {
+      $ourl = ([string]$body.onlineBaseUrl).Trim()
+      if ($ourl -and -not (Test-HttpEndpoint $ourl)) {
+        Write-JsonResponse $ctx @{ ok = $false; error = '在线 API Base URL 格式无效（需以 https:// 或 http:// 开头）。' } 400
+        return
+      }
+      $cfg.onlineBaseUrl = $ourl
+    }
+    if ($null -ne $body.onlineModel) {
+      $cfg.onlineModel = ([string]$body.onlineModel).Trim()
+    }
+    if ($null -ne $body.apiKey) {
+      $k = ([string]$body.apiKey).Trim()
+      if ($k -ne '__KEEP__') { $cfg.apiKey = $k }
+    }
+
+    Save-AgentConfig $cfg
+    $detected = Probe-LocalModelRuntimes $cfg
+    Write-JsonResponse $ctx (Format-PublicAgentStatus $cfg $detected)
+    return
+  }
+
+  if ($apiPath -eq '/api/agent/chat' -and $method -eq 'POST') {
+    $body = Read-JsonBody $ctx
+    $cfg = Get-AgentConfig
+    $target = ([string]$body.target).ToLowerInvariant()
+    $netMode = ([string]$body.netMode).ToLowerInvariant()
+
+    if ($target -ne 'local' -and $target -ne 'online') {
+      Write-JsonResponse $ctx @{ ok = $false; error = '无效的模型路由目标（仅支持 local 或 online）。' } 400
+      return
+    }
+
+    $endpoint = ''
+    $modelName = ''
+    $apiKey = ''
+    $bypassProxy = $false
+
+    if ($target -eq 'online') {
+      # 后端物理级双重锁：非显式 online 模式一律拒绝出网
+      if ($netMode -ne 'online') {
+        Write-JsonResponse $ctx @{ ok = $false; error = '当前处于离线或自动保护模式，服务端已拦截在线大模型 API 请求。请先将左上角网络模式显式切换为「在线」。' } 403
+        return
+      }
+      if (-not $cfg.onlineBaseUrl -or -not $cfg.apiKey) {
+        Write-JsonResponse $ctx @{ ok = $false; error = '尚未配置在线 API 地址或 API Key，请先在「模型配置」中保存。' } 400
+        return
+      }
+      $endpoint = Resolve-ChatCompletionsUrl $cfg.onlineBaseUrl
+      $modelName = if ($body.model) { [string]$body.model } else { $cfg.onlineModel }
+      $apiKey = $cfg.apiKey
+      $bypassProxy = $false
+    } else {
+      $localBase = if ($body.baseUrl) { [string]$body.baseUrl } else { $cfg.localBaseUrl }
+      if (-not (Test-LoopbackEndpoint $localBase)) {
+        Write-JsonResponse $ctx @{ ok = $false; error = '本地模型推理通道仅允许访问 127.0.0.1 / localhost，已拦截非法地址。' } 403
+        return
+      }
+      $endpoint = Resolve-ChatCompletionsUrl $localBase
+      $modelName = [string]$body.model
+      $bypassProxy = $true
+    }
+
+    if (-not $modelName) {
+      Write-JsonResponse $ctx @{ ok = $false; error = '未指定要调用的模型名称。' } 400
+      return
+    }
+
+    $upstreamPayload = @{
+      model       = $modelName
+      messages    = $body.messages
+      stream      = $false
+      temperature = if ($null -ne $body.temperature) { [double]$body.temperature } else { 0.2 }
+    }
+    if ($body.tools -and $body.tools.Count -gt 0) {
+      $upstreamPayload['tools'] = $body.tools
+      $upstreamPayload['tool_choice'] = 'auto'
+    }
+
+    $reqJson = $upstreamPayload | ConvertTo-Json -Depth 14 -Compress
+    $res = Invoke-AgentJsonPost $endpoint $apiKey $reqJson 90000 $bypassProxy
+    if (-not $res.ok) {
+      Write-JsonResponse $ctx @{ ok = $false; error = '模型服务调用失败（HTTP ' + $res.status + '）：' + $res.error } 502
+      return
+    }
+
+    try {
+      $parsed = $res.body | ConvertFrom-Json
+      Write-JsonResponse $ctx @{ ok = $true; response = $parsed }
+    } catch {
+      Write-JsonResponse $ctx @{ ok = $false; error = '模型返回内容不是有效 JSON：' + $_.Exception.Message } 502
+    }
+    return
+  }
+
+  Write-JsonResponse $ctx @{ ok = $false; error = '未知的智能体接口：' + $apiPath } 404
+}
+
 function Handle-Tiles3dApi($ctx, [string]$apiPath) {
   $method = $ctx.Request.HttpMethod
   if ($method -eq 'OPTIONS') {
@@ -1941,6 +2321,8 @@ $SharedState['Mime'] = $Mime
 # 锁：Wind3dJobs / Tiles3dMounts 的并发写保护
 $SharedState['Wind3dLock'] = New-Object System.Object
 $SharedState['Tiles3dLock'] = New-Object System.Object
+$SharedState['AgentLock'] = New-Object System.Object
+$SharedState['AgentConfigPath'] = (Join-Path $Root '.agent-config.local')
 # 工作线程等待请求用的信号量：
 # ConcurrentQueue 只有 TryDequeue（空队列返回 $false），没有阻塞等待。
 # 用信号量 + 队列配合：Enqueue 时 Release（唤醒一个等待者），
@@ -1989,6 +2371,7 @@ function Initialize-SharedStateForWorker {
   $script:Wind3dJobRoot = $Shared['Wind3dJobRoot']
   $script:VaultRoot = $Shared['VaultRoot']
   $script:Tiles3dMounts = $Shared['Tiles3dMounts']
+  $script:AgentConfigPath = $Shared['AgentConfigPath']
   $script:Quiet = $Shared['Quiet']
   # 压缩相关（Get-GzipBytes / Test-CompressiblePath 依赖）
   $script:CompressibleExt = $Shared['CompressibleExt']
@@ -2030,6 +2413,13 @@ function Invoke-RequestHandler($ctx) {
     }
     if ($apiPath -like '/api/tiles3d/*') {
       try { Handle-Tiles3dApi $ctx $apiPath }
+      catch {
+        try { Write-JsonResponse $ctx @{ ok = $false; error = $_.Exception.Message } 500 } catch { }
+      }
+      return
+    }
+    if ($apiPath -like '/api/agent/*') {
+      try { Handle-AgentApi $ctx $apiPath }
       catch {
         try { Write-JsonResponse $ctx @{ ok = $false; error = $_.Exception.Message } 500 } catch { }
       }

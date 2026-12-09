@@ -296,6 +296,20 @@
       setMode: function (m) { return window.LEPerf ? window.LEPerf.setMode(m, 'api') : null; },
       getEffective: function () { return window.LEPerf ? window.LEPerf.getEffective() : null; },
     },
+
+    /** 内置智能助手（L0 规则 + 本地分级模型 + 在线 API 网关） */
+    agent: {
+      ask: function (text, opts) { return requireModule('LEAgent', 'ask').ask(text, opts); },
+      runTool: function (name, params, opts) { return requireModule('LEAgentTools', 'execute').execute(name, params, opts); },
+      listTools: function () { return requireModule('LEAgentTools', 'listTools').listTools(); },
+      getTier: function () { return requireModule('LEAgent', 'getTier').getTier(); },
+      setTier: function (tier) { return requireModule('LEAgent', 'setTier').setTier(tier); },
+      probeStatus: function () { return requireModule('LEAgent', 'probeStatus').probeStatus(); },
+      saveConfig: function (cfg) { return requireModule('LEAgent', 'saveConfig').saveConfig(cfg); },
+      open: function () { return requireModule('LEAgentUI', 'open').open(); },
+      close: function () { return requireModule('LEAgentUI', 'close').close(); },
+      toggle: function () { return requireModule('LEAgentUI', 'toggle').toggle(); },
+    },
   };
 
   window.MaoMaoEarth = api;

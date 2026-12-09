@@ -18,6 +18,7 @@
   </script>
   <link rel="stylesheet" href="css/app.css" />
   <link rel="stylesheet" href="css/tools.css?v=measure-panel-2" />
+  <link rel="stylesheet" href="css/agent.css" />
   <script>window.CESIUM_BASE_URL = 'vendor/cesium/';</script>
   <script src="vendor/cesium/Cesium.js"></script>
 </head>
@@ -54,6 +55,7 @@
       <button id="btn-import-report" class="btn" title="导入自检：查看导入结果、坐标系处理、失败原因与补救办法">导入自检</button>
       <span class="top-sep" aria-hidden="true"></span>
       <button id="btn-qgis" class="btn" title="分析工具箱：坡度/坡向/山体阴影/等值线/高程统计/缓冲区/质心/凸包/长度面积/沿线剖面/插值（内置原生引擎，纯离线，无需安装 QGIS）">工具箱</button>
+      <button id="btn-agent" class="btn" title="智能助手：中文自然语言操控地球、空间分析与风场（快捷键 Alt+A）">智能助手</button>
       <button id="btn-home" class="btn" title="回到全球视角">回到全球</button>
       <button id="btn-perf" class="btn" title="性能模式：自动/流畅/均衡/高画质">性能：自动</button>
       <button id="btn-2d" class="btn" title="切换 2D / 3D">2D</button>
@@ -1069,6 +1071,9 @@
   <script src="js/ui-font.js"></script>
   <script src="js/sidebar-nav.js"></script>
   <script src="js/net-status.js"></script>
+  <script src="js/agent-tools.js"></script>
+  <script src="js/agent.js"></script>
+  <script src="js/agent-ui.js"></script>
   <script src="js/api.js"></script>
   <script src="js/main.js"></script>
 </body>
