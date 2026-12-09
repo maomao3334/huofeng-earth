@@ -342,28 +342,47 @@
     return _loc;
   }
 
-  /** 从缓存瓦片做双线性采样；瓦片缺失返回 null。 */
+  /** 从缓存瓦片做跨瓦片无缝双线性采样；瓦片缺失返回 null。 */
   function sampleTile(meta, tx, ty, ix, iy) {
     const cache = cacheOf(meta.level);
     const hit = cache.get(tileKey(tx, ty));
     if (!hit) return null;
     const t = meta.tileSize;
     const d = hit.data;
-    // 瓦片内坐标 → 瓦片像素索引
     const x0 = Math.floor(ix);
     const y0 = Math.floor(iy);
     const tx2 = ix - x0;
     const ty2 = iy - y0;
-    const x1 = x0 + 1 < t ? x0 + 1 : x0;
-    const y1 = y0 + 1 < t ? y0 + 1 : y0;
-    const r0 = y0 * t;
-    const r1 = y1 * t;
-    const v =
-      d[r0 + x0] * (1 - tx2) * (1 - ty2) +
-      d[r0 + x1] * tx2 * (1 - ty2) +
-      d[r1 + x0] * (1 - tx2) * ty2 +
-      d[r1 + x1] * tx2 * ty2;
-    return v;
+    const gx0 = tx * t + x0;
+    const gy0 = ty * t + y0;
+    const gx1 = gx0 + 1 < meta.width ? gx0 + 1 : gx0;
+    const gy1 = gy0 + 1 < meta.height ? gy0 + 1 : gy0;
+    const v00 = d[y0 * t + x0];
+    let v10, v01, v11;
+    if (x0 + 1 < t && y0 + 1 < t) {
+      const r0 = y0 * t;
+      const r1 = (y0 + 1) * t;
+      v10 = d[r0 + x0 + 1];
+      v01 = d[r1 + x0];
+      v11 = d[r1 + x0 + 1];
+    } else {
+      const readAt = function (gx, gy, fallback) {
+        const ntx = (gx / t) | 0;
+        const nty = (gy / t) | 0;
+        if (ntx === tx && nty === ty) return d[(gy - nty * t) * t + (gx - ntx * t)];
+        const nh = cache.get(tileKey(ntx, nty));
+        return nh ? nh.data[(gy - nty * t) * t + (gx - ntx * t)] : fallback;
+      };
+      v10 = readAt(gx1, gy0, v00);
+      v01 = readAt(gx0, gy1, v00);
+      v11 = readAt(gx1, gy1, v10);
+    }
+    return (
+      v00 * (1 - tx2) * (1 - ty2) +
+      v10 * tx2 * (1 - ty2) +
+      v01 * (1 - tx2) * ty2 +
+      v11 * tx2 * ty2
+    );
   }
 
   /* ------------------------------------------------------------------ *
@@ -1530,6 +1549,174 @@
     return ov.pending[level];
   }
 
+  const OVERLAY_NODATA = -32768;
+  const OVERLAY_VALID_MIN = -9000;
+
+  /**
+   * 清洗叠加 DEM 外框边界瓦片中的无效 padding 与常数填充楔形带（如重投影黑边被均值填平的旧包），
+   * 将与整幅图外边界连通的大段恒定填充区标记为 -32768，让采样器无缝回退到底层 DEM。
+   */
+  function sanitizeOverlayEdgeTile(data, meta, tx, ty) {
+    const t = meta.tileSize;
+    const bw = Math.max(0, Math.min(t, meta.width - tx * t));
+    const bh = Math.max(0, Math.min(t, meta.height - ty * t));
+    if (bw < t || bh < t) {
+      for (let y = 0; y < t; y++) {
+        const row = y * t;
+        for (let x = 0; x < t; x++) {
+          if (x >= bw || y >= bh) data[row + x] = OVERLAY_NODATA;
+        }
+      }
+    }
+    if (bw <= 0 || bh <= 0) return;
+
+    const borderSeeds = [];
+    const counts = new Map();
+    const recordSeed = function (x, y) {
+      const idx = y * t + x;
+      const v = data[idx];
+      if (v <= OVERLAY_VALID_MIN) return;
+      borderSeeds.push(idx);
+      counts.set(v, (counts.get(v) || 0) + 1);
+    };
+
+    const isLeft = tx === 0;
+    const isRight = tx === meta.cols - 1;
+    const isTop = ty === 0;
+    const isBottom = ty === meta.rows - 1;
+    if (isLeft) for (let y = 0; y < bh; y++) recordSeed(0, y);
+    if (isRight) for (let y = 0; y < bh; y++) recordSeed(bw - 1, y);
+    if (isTop) for (let x = 0; x < bw; x++) recordSeed(x, 0);
+    if (isBottom) for (let x = 0; x < bw; x++) recordSeed(x, bh - 1);
+
+    // 找出在外边界上连续/高频出现的疑似常数填充值（>= 16 像素）
+    let fillVal = null;
+    let maxRun = 0;
+    const checkRun = function (coords) {
+      let curV = null;
+      let run = 0;
+      for (let i = 0; i < coords.length; i++) {
+        const v = data[coords[i]];
+        if (v > OVERLAY_VALID_MIN && v === curV) {
+          run++;
+        } else {
+          curV = v;
+          run = v > OVERLAY_VALID_MIN ? 1 : 0;
+        }
+        if (run >= 16 && run > maxRun) {
+          maxRun = run;
+          fillVal = curV;
+        }
+      }
+    };
+    if (isLeft) { const c = []; for (let y = 0; y < bh; y++) c.push(y * t); checkRun(c); }
+    if (isRight) { const c = []; for (let y = 0; y < bh; y++) c.push(y * t + (bw - 1)); checkRun(c); }
+    if (isTop) { const c = []; for (let x = 0; x < bw; x++) c.push(x); checkRun(c); }
+    if (isBottom) { const c = []; for (let x = 0; x < bw; x++) c.push((bh - 1) * t + x); checkRun(c); }
+
+    if (fillVal === null) return;
+    // 确认瓦片内存在非 fillVal 的变化地形，避免误伤大片纯平水域
+    let hasOther = false;
+    for (let y = 0; y < bh && !hasOther; y++) {
+      const row = y * t;
+      for (let x = 0; x < bw; x++) {
+        const v = data[row + x];
+        if (v > OVERLAY_VALID_MIN && v !== fillVal) { hasOther = true; break; }
+      }
+    }
+    if (!hasOther) return;
+
+    const visited = new Uint8Array(t * t);
+    const queue = [];
+    for (let i = 0; i < borderSeeds.length; i++) {
+      const idx = borderSeeds[i];
+      if (!visited[idx] && data[idx] === fillVal) {
+        visited[idx] = 1;
+        queue.push(idx);
+      }
+    }
+    let head = 0;
+    while (head < queue.length) {
+      const idx = queue[head++];
+      data[idx] = OVERLAY_NODATA;
+      const x = idx % t;
+      const y = (idx / t) | 0;
+      if (x > 0) { const n = idx - 1; if (!visited[n] && data[n] === fillVal) { visited[n] = 1; queue.push(n); } }
+      if (x + 1 < bw) { const n = idx + 1; if (!visited[n] && data[n] === fillVal) { visited[n] = 1; queue.push(n); } }
+      if (y > 0) { const n = idx - t; if (!visited[n] && data[n] === fillVal) { visited[n] = 1; queue.push(n); } }
+      if (y + 1 < bh) { const n = idx + t; if (!visited[n] && data[n] === fillVal) { visited[n] = 1; queue.push(n); } }
+    }
+  }
+
+  const OVERLAY_FEATHER_PX = 20;
+
+  function smoothstep01(u) {
+    if (u <= 0) return 0;
+    if (u >= 1) return 1;
+    return u * u * (3 - 2 * u);
+  }
+
+  /**
+   * 为靠近整幅 overlay 外框或包含 NoData 像素的瓦片生成 0..OVERLAY_FEATHER_PX 的距离表，
+   * 用于在外边界约 600 m 过渡带内与底层 DEM 做平滑羽化融合，彻底消除数据源交界台阶。
+   * 内部全有效瓦片直接返回 null（零内存与分支开销）。
+   */
+  function computeOverlayFeather(data, meta, tx, ty) {
+    const t = meta.tileSize;
+    const isLeft = tx === 0;
+    const isRight = tx === meta.cols - 1;
+    const isTop = ty === 0;
+    const isBottom = ty === meta.rows - 1;
+    let hasZero = isLeft || isRight || isTop || isBottom;
+    if (!hasZero) {
+      for (let i = 0; i < data.length; i++) {
+        if (data[i] <= OVERLAY_VALID_MIN) { hasZero = true; break; }
+      }
+    }
+    if (!hasZero) return null;
+
+    const bw = Math.max(0, Math.min(t, meta.width - tx * t));
+    const bh = Math.max(0, Math.min(t, meta.height - ty * t));
+    const dist = new Uint8Array(t * t);
+    dist.fill(OVERLAY_FEATHER_PX);
+
+    for (let y = 0; y < t; y++) {
+      const row = y * t;
+      for (let x = 0; x < t; x++) {
+        if (x >= bw || y >= bh || data[row + x] <= OVERLAY_VALID_MIN) {
+          dist[row + x] = 0;
+        }
+      }
+    }
+    if (isLeft) for (let y = 0; y < bh; y++) dist[y * t] = 0;
+    if (isRight && bw > 0) for (let y = 0; y < bh; y++) dist[y * t + (bw - 1)] = 0;
+    if (isTop) for (let x = 0; x < bw; x++) dist[x] = 0;
+    if (isBottom && bh > 0) for (let x = 0; x < bw; x++) dist[(bh - 1) * t + x] = 0;
+
+    // 两遍 Chamfer 距离变换（前向 + 后向）
+    for (let y = 0; y < t; y++) {
+      const row = y * t;
+      for (let x = 0; x < t; x++) {
+        let v = dist[row + x];
+        if (v === 0) continue;
+        if (x > 0 && dist[row + x - 1] + 1 < v) v = dist[row + x - 1] + 1;
+        if (y > 0 && dist[row - t + x] + 1 < v) v = dist[row - t + x] + 1;
+        dist[row + x] = v;
+      }
+    }
+    for (let y = t - 1; y >= 0; y--) {
+      const row = y * t;
+      for (let x = t - 1; x >= 0; x--) {
+        let v = dist[row + x];
+        if (v === 0) continue;
+        if (x + 1 < t && dist[row + x + 1] + 1 < v) v = dist[row + x + 1] + 1;
+        if (y + 1 < t && dist[row + t + x] + 1 < v) v = dist[row + t + x] + 1;
+        dist[row + x] = v;
+      }
+    }
+    return dist;
+  }
+
   /** 拉一份叠加 DEM 的瓦片。 */
   function fetchOverlayTile(ov, level, tx, ty) {
     const meta = overlayLevelMeta(ov, level);
@@ -1546,9 +1733,15 @@
       .then(function (buf) {
         const expect = meta.tileSize * meta.tileSize * 2;
         if (buf.byteLength !== expect) throw new Error('瓦片大小不符');
-        overlayCache(ov, level).set(key, { data: new Int16Array(buf), t: Date.now() });
+        const data = new Int16Array(buf);
+        if (tx === 0 || ty === 0 || tx === meta.cols - 1 || ty === meta.rows - 1) {
+          sanitizeOverlayEdgeTile(data, meta, tx, ty);
+        }
+        const feather = computeOverlayFeather(data, meta, tx, ty);
+        overlayCache(ov, level).set(key, { data: data, feather: feather, t: Date.now() });
         ov.stats.requests += 1;
         ov.stats.bytes += buf.byteLength;
+        if (state.viewer && !state.viewer.isDestroyed()) state.viewer.scene.requestRender();
         return true;
       })
       .catch(function (err) {
@@ -1573,10 +1766,12 @@
       const meta = overlayLevelMeta(ov, overlayOrder(ov)[0]);
       if (!meta) return false;
       const a = locate(meta, w, n), z = locate(meta, e, s);
-      if (!a || !z || a.tx !== z.tx || a.ty !== z.ty) return false;
+      const t = meta.tileSize;
+      // 跨瓦片边界（含最右 1 列 ix>=t-1 或最下 1 行 iy>=t-1 的插值缝）交由跨瓦片逐点采样器处理
+      if (!a || !z || a.tx !== z.tx || a.ty !== z.ty || z.ix >= t - 1 || z.iy >= t - 1) return false;
       const hit = overlayCache(ov, meta.level).get(tileKey(a.tx, a.ty));
       if (!hit) return false;
-      const t = meta.tileSize, res = (meta.east-meta.west)/(meta.width-1), d = hit.data;
+      const res = (meta.east-meta.west)/(meta.width-1), d = hit.data, ft = hit.feather;
       const xs = new Int32Array(size), fs = new Float64Array(size);
       for (let i=0; i<size; i++) {
         const ix = ((w+(e-w)*i/(size-1))-meta.west)/res-a.tx*t;
@@ -1584,10 +1779,13 @@
       }
       for (let j=0; j<size; j++) {
         const iy=(meta.north-(n-(n-s)*j/(size-1)))/res-a.ty*t;
-        const y=Math.floor(iy), fy=iy-y, r=y*t, rr=Math.min(t-1,y+1)*t;
+        const y=Math.floor(iy), fy=iy-y, r=y*t, rr=(y+1)*t;
         for (let i=0; i<size; i++) {
-          const x=xs[i], xx=Math.min(t-1,x+1), fx=fs[i];
-          out[j*size+i]=(d[r+x]*(1-fx)*(1-fy)+d[r+xx]*fx*(1-fy)+d[rr+x]*(1-fx)*fy+d[rr+xx]*fx*fy)*exag;
+          const x=xs[i], xx=x+1, fx=fs[i];
+          if (ft && (ft[r+x]<OVERLAY_FEATHER_PX || ft[r+xx]<OVERLAY_FEATHER_PX || ft[rr+x]<OVERLAY_FEATHER_PX || ft[rr+xx]<OVERLAY_FEATHER_PX)) return false;
+          const v00=d[r+x], v10=d[r+xx], v01=d[rr+x], v11=d[rr+xx];
+          if (!(v00>OVERLAY_VALID_MIN && v10>OVERLAY_VALID_MIN && v01>OVERLAY_VALID_MIN && v11>OVERLAY_VALID_MIN)) return false;
+          out[j*size+i]=(v00*(1-fx)*(1-fy)+v10*fx*(1-fy)+v01*(1-fx)*fy+v11*fx*fy)*exag;
         }
       }
       return true;
@@ -1627,25 +1825,81 @@
     batchMeshes++;
     return true;
   }
-  function sampleOverlayTile(ov, meta, tx, ty, ix, iy) {
-    const hit = overlayCache(ov, meta.level).get(tileKey(tx, ty));
+  const _ovRes = { h: 0, w: 1 };
+
+  function sampleOverlayTileWeighted(ov, meta, tx, ty, ix, iy) {
+    const cache = overlayCache(ov, meta.level);
+    const hit = cache.get(tileKey(tx, ty));
     if (!hit) return null;
     const t = meta.tileSize;
     const d = hit.data;
+    const ft = hit.feather;
     const x0 = Math.floor(ix);
     const y0 = Math.floor(iy);
     const tx2 = ix - x0;
     const ty2 = iy - y0;
-    const x1 = x0 + 1 < t ? x0 + 1 : x0;
-    const y1 = y0 + 1 < t ? y0 + 1 : y0;
-    const r0 = y0 * t;
-    const r1 = y1 * t;
-    return (
-      d[r0 + x0] * (1 - tx2) * (1 - ty2) +
-      d[r0 + x1] * tx2 * (1 - ty2) +
-      d[r1 + x0] * (1 - tx2) * ty2 +
-      d[r1 + x1] * tx2 * ty2
-    );
+    const idx00 = y0 * t + x0;
+    const v00 = d[idx00];
+    if (!(v00 > OVERLAY_VALID_MIN)) return null;
+
+    let v10, v01, v11;
+    let f00 = ft ? ft[idx00] : OVERLAY_FEATHER_PX;
+    let f10, f01, f11;
+
+    if (x0 + 1 < t && y0 + 1 < t) {
+      const r0 = y0 * t;
+      const r1 = (y0 + 1) * t;
+      v10 = d[r0 + x0 + 1];
+      v01 = d[r1 + x0];
+      v11 = d[r1 + x0 + 1];
+      if (ft) {
+        f10 = ft[r0 + x0 + 1];
+        f01 = ft[r1 + x0];
+        f11 = ft[r1 + x0 + 1];
+      } else {
+        f10 = f01 = f11 = OVERLAY_FEATHER_PX;
+      }
+    } else {
+      const gx0 = tx * t + x0;
+      const gy0 = ty * t + y0;
+      const gx1 = gx0 + 1 < meta.width ? gx0 + 1 : gx0;
+      const gy1 = gy0 + 1 < meta.height ? gy0 + 1 : gy0;
+      const readCell = function (gx, gy, fbV, fbF) {
+        const ntx = (gx / t) | 0;
+        const nty = (gy / t) | 0;
+        const hTile = (ntx === tx && nty === ty) ? hit : cache.get(tileKey(ntx, nty));
+        if (!hTile) return [fbV, fbF];
+        const li = (gy - nty * t) * t + (gx - ntx * t);
+        return [hTile.data[li], hTile.feather ? hTile.feather[li] : OVERLAY_FEATHER_PX];
+      };
+      const c10 = readCell(gx1, gy0, v00, f00);
+      const c01 = readCell(gx0, gy1, v00, f00);
+      const c11 = readCell(gx1, gy1, c10[0], c10[1]);
+      v10 = c10[0]; f10 = c10[1];
+      v01 = c01[0]; f01 = c01[1];
+      v11 = c11[0]; f11 = c11[1];
+    }
+
+    if (!(v10 > OVERLAY_VALID_MIN && v01 > OVERLAY_VALID_MIN && v11 > OVERLAY_VALID_MIN)) {
+      return null;
+    }
+    const w00 = (1 - tx2) * (1 - ty2);
+    const w10 = tx2 * (1 - ty2);
+    const w01 = (1 - tx2) * ty2;
+    const w11 = tx2 * ty2;
+    _ovRes.h = v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11;
+    if (f00 >= OVERLAY_FEATHER_PX && f10 >= OVERLAY_FEATHER_PX && f01 >= OVERLAY_FEATHER_PX && f11 >= OVERLAY_FEATHER_PX) {
+      _ovRes.w = 1;
+    } else {
+      const f = f00 * w00 + f10 * w10 + f01 * w01 + f11 * w11;
+      _ovRes.w = smoothstep01(f / OVERLAY_FEATHER_PX);
+    }
+    return _ovRes;
+  }
+
+  function sampleOverlayTile(ov, meta, tx, ty, ix, iy) {
+    const r = sampleOverlayTileWeighted(ov, meta, tx, ty, ix, iy);
+    return r ? r.h : null;
   }
 
   /** 该经纬度是否落在 overlay 范围内。 */
@@ -1675,7 +1929,7 @@
    * 从 overlay 取高程；未命中返回 null。
    * 从**最细层**开始，瓦片未缓存时向下回退到更粗的层。
    */
-  function overlayHeightAt(ov, lon, lat) {
+  function overlaySampleAt(ov, lon, lat) {
     if (!ov.indexReady) return null;
     if (!overlayCovers(ov, lon, lat)) return null;
     const levels = overlayOrder(ov);
@@ -1684,10 +1938,15 @@
       if (!meta) continue;
       const loc = scratchLocate(meta, lon, lat);
       if (!loc) continue;
-      const v = sampleOverlayTile(ov, meta, loc.tx, loc.ty, loc.ix, loc.iy);
-      if (v !== null) return v;
+      const r = sampleOverlayTileWeighted(ov, meta, loc.tx, loc.ty, loc.ix, loc.iy);
+      if (r !== null) return r;
     }
     return null;
+  }
+
+  function overlayHeightAt(ov, lon, lat) {
+    const r = overlaySampleAt(ov, lon, lat);
+    return r ? r.h : null;
   }
 
   /**
@@ -1807,9 +2066,9 @@
     const res = (meta.east - meta.west) / (meta.width - 1);
     const t = meta.tileSize;
     const x0 = Math.max(0, Math.floor((west - meta.west) / res / t));
-    const x1 = Math.min(meta.cols - 1, Math.floor((east - meta.west) / res / t));
+    const x1 = Math.min(meta.cols - 1, Math.floor(((east - meta.west) / res + 1) / t));
     const y0 = Math.max(0, Math.floor((meta.north - north) / res / t));
-    const y1 = Math.min(meta.rows - 1, Math.floor((meta.north - south) / res / t));
+    const y1 = Math.min(meta.rows - 1, Math.floor(((meta.north - south) / res + 1) / t));
     const promises = [];
     for (let ty = y0; ty <= y1; ty++) {
       for (let tx = x0; tx <= x1; tx++) {
@@ -1875,28 +2134,45 @@
     if (!state.enabled) return null;
     if (!isFinite(lon) || !isFinite(lat)) return null;
 
-    // 0) 叠加金字塔优先（本地导入的高精度 DEM 覆盖全国金字塔）
+    // 0) 叠加金字塔优先（外边界 20 像元内记录羽化权重，与底层 DEM 平滑融合）
+    let ovH = null;
+    let ovW = 1;
     for (let i = 0; i < state.overlays.length; i++) {
       const ov = state.overlays[i];
-      const v = overlayHeightAt(ov, lon, lat);
-      if (v !== null && v !== undefined && isFinite(v)) {
-        state.hits += 1;
-        attribCount('overlay');
-        return v;
+      const r = overlaySampleAt(ov, lon, lat);
+      if (r !== null && isFinite(r.h)) {
+        if (r.w >= 0.999) {
+          state.hits += 1;
+          attribCount('overlay');
+          return r.h;
+        }
+        ovH = r.h;
+        ovW = r.w;
+        break;
       }
     }
 
-    if (!state.indexReady) return null;
+    const blendWithOverlay = function (baseVal, srcTag) {
+      state.hits += 1;
+      if (ovH !== null) {
+        attribCount('overlay');
+        return ovH * ovW + baseVal * (1 - ovW);
+      }
+      attribCount(srcTag);
+      return baseVal;
+    };
+
+    if (!state.indexReady) return ovH;
     const order = levelOrder();
-    if (!order.length) return null;
+    if (!order.length) return ovH;
     if (streaming) {
       // A verified finer source does not need a resident coarse tile below it.
       const res=layerResolutionDeg(levelMetaFast(order[0]));
       const external=finerSourceAt(lon,lat,res);
-      if(Number.isFinite(external)){state.hits++;attribCount('external');return external;}
+      if(Number.isFinite(external)) return blendWithOverlay(external, 'external');
       if(fineSrcResolutionDeg()<res){
         const fine=fineSrcHeightAt(lon,lat);
-        if(Number.isFinite(fine)){state.hits++;attribCount('fine');return fine;}
+        if(Number.isFinite(fine)) return blendWithOverlay(fine, 'fine');
       }
     }
 
@@ -1908,7 +2184,7 @@
       if (!loc) continue;
       const v = sampleTile(m, loc.tx, loc.ty, loc.ix, loc.iy);
       if (v === null) continue;
-      if(streaming){state.hits++;attribCount('pyramid');return v;}
+      if(streaming) return blendWithOverlay(v, 'pyramid');
 
       // 这层比外部更细源粗吗？粗的话先问外部源（terrain.js 注册的高精度源）。
       const layerRes = layerResolutionDeg(m);
@@ -1917,22 +2193,21 @@
       // 顺序：terrain.js 的 1″ 源（≈28 m）> 细源（z12 ≈31 m / z11 ≈76 m）> 本层。
       const external = finerSourceAt(lon, lat, layerRes);
       if (external !== null && external !== undefined && isFinite(external)) {
-        state.hits += 1;
-        attribCount('external');
-        return external;
+        return blendWithOverlay(external, 'external');
       }
       const fineRes = fineSrcResolutionDeg();
       if (fineRes < layerRes) {
         const fine = fineSrcHeightAt(lon, lat);
         if (fine !== null && isFinite(fine)) {
-          state.hits += 1;
-          attribCount('fine');
-          return fine;
+          return blendWithOverlay(fine, 'fine');
         }
       }
+      return blendWithOverlay(v, 'pyramid');
+    }
+    if (ovH !== null) {
       state.hits += 1;
-      attribCount('pyramid');
-      return v;
+      attribCount('overlay');
+      return ovH;
     }
     state.misses += 1;
     attribCount('none');
@@ -2009,9 +2284,9 @@
     south -= (north - south) * m;
     north += (north - south) * m;
     const x0 = Math.max(0, Math.floor((west - meta.west) / res / t));
-    const x1 = Math.min(meta.cols - 1, Math.floor((east - meta.west) / res / t));
+    const x1 = Math.min(meta.cols - 1, Math.floor(((east - meta.west) / res + 1) / t));
     const y0 = Math.max(0, Math.floor((meta.north - north) / res / t));
-    const y1 = Math.min(meta.rows - 1, Math.floor((meta.north - south) / res / t));
+    const y1 = Math.min(meta.rows - 1, Math.floor(((meta.north - south) / res + 1) / t));
     if (x1 < x0 || y1 < y0) return 0;
     return (x1 - x0 + 1) * (y1 - y0 + 1);
   }
@@ -2322,9 +2597,9 @@
     const res = (meta.east - meta.west) / (meta.width - 1);
     const t = meta.tileSize;
     const x0 = Math.max(0, Math.floor((west - meta.west) / res / t));
-    const x1 = Math.min(meta.cols - 1, Math.floor((east - meta.west) / res / t));
+    const x1 = Math.min(meta.cols - 1, Math.floor(((east - meta.west) / res + 1) / t));
     const y0 = Math.max(0, Math.floor((meta.north - north) / res / t));
-    const y1 = Math.min(meta.rows - 1, Math.floor((meta.north - south) / res / t));
+    const y1 = Math.min(meta.rows - 1, Math.floor(((meta.north - south) / res + 1) / t));
 
     const cache = cacheOf(level);
     const pend = pendingOf(level);
@@ -2510,9 +2785,9 @@
     const res = (meta.east - meta.west) / (meta.width - 1);
     const t = meta.tileSize;
     const x0 = Math.max(0, Math.floor((west - meta.west) / res / t));
-    const x1 = Math.min(meta.cols - 1, Math.floor((east - meta.west) / res / t));
+    const x1 = Math.min(meta.cols - 1, Math.floor(((east - meta.west) / res + 1) / t));
     const y0 = Math.max(0, Math.floor((meta.north - north) / res / t));
-    const y1 = Math.min(meta.rows - 1, Math.floor((meta.north - south) / res / t));
+    const y1 = Math.min(meta.rows - 1, Math.floor(((meta.north - south) / res + 1) / t));
     const cache = cacheOf(state.level);
     const pend = pendingOf(state.level);
     const skipPyramid = streaming && cesiumLevelOfSpan(Math.max(east-west, north-south)) < 5;
@@ -3246,9 +3521,9 @@
     const res = (meta.east - meta.west) / (meta.width - 1);
     const t = meta.tileSize;
     const x0 = Math.max(0, Math.floor((west - meta.west) / res / t));
-    const x1 = Math.min(meta.cols - 1, Math.floor((east - meta.west) / res / t));
+    const x1 = Math.min(meta.cols - 1, Math.floor(((east - meta.west) / res + 1) / t));
     const y0 = Math.max(0, Math.floor((meta.north - north) / res / t));
-    const y1 = Math.min(meta.rows - 1, Math.floor((meta.north - south) / res / t));
+    const y1 = Math.min(meta.rows - 1, Math.floor(((meta.north - south) / res + 1) / t));
     const keys = [];
     for (let ty = y0; ty <= y1; ty++) {
       for (let tx = x0; tx <= x1; tx++) keys.push(level + ':' + tileKey(tx, ty));

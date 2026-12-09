@@ -1251,45 +1251,54 @@
         const lat = north - j * resDeg;
         rowMap[j] = lat;
       }
-      // 逐点用同一套重采样逻辑（源像素 → 值）
-      const stretches = [{ min: mn, max: mx === mn ? mn + 1 : mx }];
-      const useRGB = false;
+      const DEM_NODATA = -32768;
+      const srcNoData = src.nodata != null && isFiniteNum(src.nodata) ? src.nodata : null;
+      const sampleElev = function (sx, sy) {
+        if (sx < 0 || sy < 0 || sx > srcW - 1 || sy > srcH - 1) return null;
+        const x0 = Math.floor(sx), y0 = Math.floor(sy);
+        const x1 = Math.min(srcW - 1, x0 + 1), y1 = Math.min(srcH - 1, y0 + 1);
+        const fx = sx - x0, fy = sy - y0;
+        const v00 = band[y0 * srcW + x0];
+        const v10 = band[y0 * srcW + x1];
+        const v01 = band[y1 * srcW + x0];
+        const v11 = band[y1 * srcW + x1];
+        const bad = function (v) {
+          return !isFiniteNum(v) || v <= -9000 || (srcNoData != null && v === srcNoData);
+        };
+        if (bad(v00) || bad(v10) || bad(v01) || bad(v11)) return null;
+        return v00 * (1 - fx) * (1 - fy) + v10 * fx * (1 - fy) + v01 * (1 - fx) * fy + v11 * fx * fy;
+      };
       for (let j = 0; j < H; j++) {
         const lat = rowMap[j];
         for (let i = 0; i < W; i++) {
           const lon = west + i * resDeg;
           const sp = sourcePixelFor(src, lon, lat);
-          let v = 0;
+          let v = DEM_NODATA;
           if (sp) {
-            v = sampleBilinear([band], sp[0], sp[1], srcW, srcH, stretches, useRGB)[0];
+            const ev = sampleElev(sp[0], sp[1]);
+            if (ev != null) v = ev;
           }
           grid[j * W + i] = v;
         }
       }
-      // 量化到 int16
+      // 量化到 int16（保留 -32768 作为标准 NoData 透明标记）
       const q = new Int16Array(W * H);
       for (let i = 0; i < q.length; i++) {
-        q[i] = Math.max(-32768, Math.min(32767, Math.round(grid[i])));
+        const gv = grid[i];
+        q[i] = gv <= -9000 ? DEM_NODATA : Math.max(-32767, Math.min(32767, Math.round(gv)));
       }
-      // 切块写出
+      // 切块写出（超出有效宽高的边缘 padding 填 -32768 NoData，避免边缘延伸出高墙）
       const cols = Math.ceil(W / tileSize);
       const rows = Math.ceil(H / tileSize);
       for (let ty = 0; ty < rows; ty++) {
         for (let tx = 0; tx < cols; tx++) {
           const block = new Int16Array(tileSize * tileSize);
+          block.fill(DEM_NODATA);
           const bh = Math.min(tileSize, H - ty * tileSize);
           const bw = Math.min(tileSize, W - tx * tileSize);
           for (let y = 0; y < bh; y++) {
             for (let x = 0; x < bw; x++) {
               block[y * tileSize + x] = q[(ty * tileSize + y) * W + (tx * tileSize + x)];
-            }
-          }
-          // 边缘瓦片用边缘复制补齐（与 tools/make_china_dem.py 一致）
-          for (let y = 0; y < tileSize; y++) {
-            for (let x = 0; x < tileSize; x++) {
-              const sx = Math.min(x, bw - 1);
-              const sy = Math.min(y, bh - 1);
-              block[y * tileSize + x] = q[(ty * tileSize + sy) * W + (tx * tileSize + sx)];
             }
           }
           yield { path: 'dem/l' + lv.level + '/' + tx + '/' + ty + '.bin',
