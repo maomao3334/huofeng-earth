@@ -231,7 +231,7 @@
 
     // --- 目标画布尺寸 ---
     const rOpt = opts.resample || {};
-    const maxSize = rOpt.maxSize || 2048;
+    const maxSize = rOpt.maxSize || 4096;
     const midLat = (fp.north + fp.south) / 2;
     const mPerDegLon = 111320 * Math.cos((midLat * Math.PI) / 180);
     const mPerDegLat = 110574;

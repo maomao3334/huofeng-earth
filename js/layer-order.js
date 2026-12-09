@@ -71,6 +71,7 @@
     hillshade: 1,
     satellite: 2,
     baked: 2.5,
+    local: 2.8,
     user: 3,
   };
 
@@ -283,6 +284,9 @@
       } else if (/烘焙|baked/i.test(name)) {
         // 预烘焙影像层（卫星 × 晕渲 乘法合成）：压在卫星影像之上
         addSystem(found, 'baked');
+      } else if (found.localImagery) {
+        // 本机预置区域影像：压在自带全球卫星之上，但永远位于用户新导入图层之下
+        addSystem(found, 'local');
       } else if (/卫星影像|Sentinel/i.test(name)) {
         addSystem(found, 'satellite');
       } else {

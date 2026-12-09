@@ -392,7 +392,11 @@
     try {
       const viewer = le && le.viewer;
       if (viewer) {
-        viewer.resolutionScale = profile.resolutionScale;
+        const dpr = Math.max(1, window.devicePixelRatio || 1);
+        const targetRatio = profile.key === 'high' ? Math.min(dpr, 1.5) : profile.resolutionScale;
+        viewer.resolutionScale = viewer.useBrowserRecommendedResolution === false
+          ? (targetRatio / dpr)
+          : targetRatio;
         if (viewer.scene && viewer.scene.globe) {
           viewer.scene.globe.maximumScreenSpaceError = moving ? Math.max(4, profile.screenSpaceError * 2.5) : stationaryError(viewer, profile);
         }

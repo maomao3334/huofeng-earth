@@ -717,8 +717,8 @@
         if (provider.rectangle) state.le.flyTo({ rectangle: provider.rectangle });
       },
     });
-    // 登记到图层栈：本地影像属于用户内容，排在自带卫星影像之上。
-    if (window.LELayerOrder) window.LELayerOrder.addUser(entry);
+    // 登记到图层栈：本机预置影像排在自带全球卫星之上，但位于用户新导入影像之下，防止异步加载插队遮挡。
+    if (window.LELayerOrder) window.LELayerOrder.addSystem(entry, 'local');
     state.loaded.set(id, { ds: ds, entry: entry, layer: layer, provider: provider });
     refreshCard(id);
     refreshCount();
@@ -772,7 +772,7 @@
     if (!state.le || !state.le.viewer) return;
     if (window.LELayerOrder) {
       for (const rec of state.loaded.values()) {
-        if (rec.entry) window.LELayerOrder.addUser(rec.entry);
+        if (rec.entry) window.LELayerOrder.addSystem(rec.entry, 'local');
       }
       window.LELayerOrder.apply();
       requestSceneRender();

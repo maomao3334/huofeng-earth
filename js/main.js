@@ -89,6 +89,7 @@
     infoBox: false,
     selectionIndicator: false,
     shouldAnimate: false,
+    useBrowserRecommendedResolution: false,
     requestRenderMode: !continuousRender,
     maximumRenderTimeChange: Infinity,
     contextOptions: { webgl: { alpha: false, antialias: true } },

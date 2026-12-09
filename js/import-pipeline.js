@@ -954,6 +954,13 @@
     }
 
     const groups = groupFiles(remainingFiles);
+    // 让 .vrt 虚拟镶嵌分组先执行，以便它接管的本地子景文件不重复挂载两份
+    groups.sort((a, b) => {
+      const av = a && a.primary && /\.vrt$/i.test(a.primary.name || '') ? 0 : 1;
+      const bv = b && b.primary && /\.vrt$/i.test(b.primary.name || '') ? 0 : 1;
+      return av - bv;
+    });
+    const claimedByVrt = new Set();
 
     for (const g of groups) {
       if (!g.primary) {
@@ -967,8 +974,14 @@
         pushFail(g.name, reason, g);
         continue;
       }
+      if (claimedByVrt.has((g.primary.name || '').toLowerCase())) {
+        continue;
+      }
       try {
         const r = await buildLayer(le, g);
+        if (r && Array.isArray(r.claimedFiles)) {
+          for (const cf of r.claimedFiles) claimedByVrt.add(String(cf).toLowerCase());
+        }
         const unitLabel = r.kind === 'tiles'
           ? (' 张瓦片' + (r.minZoom != null ? ' · z' + r.minZoom + '–' + r.maxZoom : ''))
           : (r.kind === 'raster' ? ' 个像元' : ' 个要素');
